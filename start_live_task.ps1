@@ -65,12 +65,19 @@ function Stop-StaleProbe {
     return $stopped
 }
 
-# Rotate live-server.log if it exceeds 10 MB
-$maxLogBytes = 10MB
-if (Test-Path -LiteralPath $logPath) {
-    $logInfo = Get-Item -LiteralPath $logPath -ErrorAction SilentlyContinue
-    if ($logInfo -and $logInfo.Length -gt $maxLogBytes) {
-        Move-Item -LiteralPath $logPath -Destination "$logPath.1" -Force
+# Rotate live-server.log and server.log (>10 MB) and guard.log (>5 MB)
+$guardLogPath = Join-Path $logDir 'guard.log'
+$rotLimits = @{
+    $logPath = 10MB
+    $serverLogPath = 10MB
+    $guardLogPath = 5MB
+}
+foreach ($rotPath in $rotLimits.Keys) {
+    if (Test-Path -LiteralPath $rotPath) {
+        $logInfo = Get-Item -LiteralPath $rotPath -ErrorAction SilentlyContinue
+        if ($logInfo -and $logInfo.Length -gt $rotLimits[$rotPath]) {
+            Move-Item -LiteralPath $rotPath -Destination "$rotPath.1" -Force
+        }
     }
 }
 

@@ -18,16 +18,16 @@ A security-hardened **Model Context Protocol (MCP)** server that gives **Gemini 
 |---|---|---|
 | `probe` | Read-only | Connectivity and OAuth health check |
 | `list_workspaces` | Read-only | List configured workspace names and local roots |
-| `list_workspace_dir` | Read-only | Browse directory tree up to configurable depth/limit |
+| `list_workspace_dir` | Read-only | Browse directory tree with `after_path` cursor pagination and `sort` (`name`/`mtime`) |
 | `find_workspace_files` | Read-only | Fast filename search via Everything CLI (falls back to `rg --files`) |
-| `search_workspace_content` | Read-only | Case-insensitive literal text search powered by `rg.exe` |
-| `search_workspace_ast` | Read-only | Structural code search powered by `ast-grep` |
+| `search_workspace_content` | Read-only | Case-insensitive literal search via `rg.exe --json` streaming (1 MiB file cap, centered snippets) |
+| `search_workspace_ast` | Read-only | Structural code search via `ast-grep --json=stream` (1 MiB file cap, centered snippets) |
 | `read_workspace_ranges` | Read-only | Read up to 8 line ranges with version hashes for optimistic edits |
 | `query_workspace_git` | Read-only | Inspect `status`, `log`, or unstaged `diff` inside a workspace |
 | `edit_workspace_file` | Write | Apply 1–12 unique replacements with CRLF preservation and auto-backup |
 | `write_workspace_file` | Write | Create or overwrite a UTF-8 file with version guard and auto-backup |
 | `run_workspace_command` | Exec | Run PowerShell commands synchronously or as background jobs |
-| `read_command_job` | Read-only | Poll stdout/stderr and exit status of a command job |
+| `read_command_job` | Read-only | Poll status, elapsed/remaining time, `suggested_poll_seconds`, `offset`/`since_offset` paging, or `query` search |
 | `stop_command_job` | Exec | Terminate a running background command job and its child process tree |
 
 ## Quick Start
@@ -111,3 +111,11 @@ No `RestartOnFailure` is configured. Recovery is the guard's job: it checks the 
 ## License
 
 [MIT](LICENSE)
+
+## Limits & Safety Defaults
+
+- **File read/write size**: up to `1 MiB` UTF-8 per file (`MAX_TEXT_BYTES` / `MAX_READ_BYTES`).
+- **Range reads (`read_workspace_ranges`)**: up to `300` lines and `12,288` characters per range, with a `28 KiB` cross-range response budget preserving valid `next` cursors; missing parent directories return `version: "missing"`.
+- **Search streaming**: `search_workspace_content` uses `rg --json` streaming (`1M` max filesize, centered UTF-8-aware match windows, safe event cap); `search_workspace_ast` uses `ast-grep --json=stream` with clean truncation and `diagnostics` excluded.
+- **Selective `.agents/` allowlist & extensionless text**: safe `.agents/` subdirectories (`handoffs`, `rules`, `skills`, `plans`, `workflows`, `templates`, `docs`, `notes`, `memory`) and root docs (`README.md`, `INDEX.md`, `AGENTS.md`) plus common text/config files (`LICENSE`, `Dockerfile`, `Makefile`, `.gitignore`, `.gitattributes`, `.editorconfig`, `.log`, `.cfg`, `.conf`, `.jsonl`, `.svg`, etc.) are allowed, while `.agents/credentials`, `.env*`, `.netrc`, `.pgpass`, `.pypirc`, `secrets`, `api_key*`, `auth_token*`, `cookie*`, `id_rsa`, `id_ed25519`, and cert/key extensions stay strictly blocked across Python and CLI globs.
+- **Command execution & keep-alive**: `read_command_job` returns `elapsed_seconds`, `timeout_seconds`, `remaining_seconds`, `stdout_chars`, `stderr_chars`, `suggested_poll_seconds`, and supports `since_offset` tail-delta reads with buffered spill handles and bounded concurrent spill reads. Set `MCP_KEEP_ALIVE_SECONDS` (default `75`) to tune Uvicorn keep-alive.

@@ -18,16 +18,16 @@
 |---|---|---|
 | `probe` | 只读 | 连通性与 OAuth 鉴权探针 |
 | `list_workspaces` | 只读 | 列出已配置的工作区名称与根目录 |
-| `list_workspace_dir` | 只读 | 按指定深度与数量上限浏览目录结构 |
+| `list_workspace_dir` | 只读 | 浏览目录结构，支持 `after_path` 游标分页与 `sort`（`name`/`mtime`） |
 | `find_workspace_files` | 只读 | 通过 Everything CLI 搜索文件名（自动降级 `rg --files`） |
-| `search_workspace_content` | 只读 | 基于 `rg.exe` 的大小写不敏感文本搜索 |
-| `search_workspace_ast` | 只读 | 基于 `ast-grep` 的代码结构检索 |
+| `search_workspace_content` | 只读 | 基于 `rg.exe --json` 流式检索（1 MiB 文件上限、命中居中截断） |
+| `search_workspace_ast` | 只读 | 基于 `ast-grep --json=stream` 流式结构检索（1 MiB 上限、居中截断） |
 | `read_workspace_ranges` | 只读 | 批量读取最多 8 个行区间并返回版本哈希 |
 | `query_workspace_git` | 只读 | 查看工作区内的 `status`、`log` 或未暂存 `diff` |
 | `edit_workspace_file` | 写入 | 精确替换 1–12 处文本，保留原换行符并自动备份 |
 | `write_workspace_file` | 写入 | 新建或覆写 UTF-8 文件，支持版本校验与自动备份 |
 | `run_workspace_command` | 执行 | 同步或后台运行 PowerShell 命令 |
-| `read_command_job` | 只读 | 查询命令任务状态及捕获的 stdout/stderr |
+| `read_command_job` | 只读 | 查询状态、耗时/剩余时间、`suggested_poll_seconds`、`offset`/`since_offset` 分页与 `query` 检索 |
 | `stop_command_job` | 执行 | 终止运行中的后台任务及其子进程树 |
 
 ## 快速开始
@@ -99,3 +99,11 @@ $env:MCP_ALLOW_DCR = '1'   # 首次在 Gemini App 关联连接器时临时开启
 ## 开源协议
 
 [MIT](LICENSE)
+
+## 默认限制与安全策略
+
+- **单文件读写上限**：`1 MiB` UTF-8（`MAX_TEXT_BYTES` / `MAX_READ_BYTES`）。
+- **范围读取（`read_workspace_ranges`）**：单段最多 `300` 行、`12,288` 字符，跨段总预算 `28 KiB`，保留合法 `next` 续读游标；父目录不存在时返回 `version: "missing"`。
+- **流式搜索**：`search_workspace_content` 使用 `rg --json` 流式读取（`1M` 文件大小上限、按 UTF-8 字节偏移居中截断）；`search_workspace_ast` 使用 `ast-grep --json=stream` 流式解析并排除 `diagnostics`。
+- **`.agents/` 选择性白名单与无扩展名文本**：允许安全 `.agents/` 子目录（`handoffs`、`rules`、`skills`、`plans`、`workflows`、`templates`、`docs`、`notes`、`memory`）与根目录文档（`README.md`、`INDEX.md`、`AGENTS.md`）以及常见文本/配置文件（`LICENSE`、`Dockerfile`、`Makefile`、`.gitignore`、`.gitattributes`、`.editorconfig`、`.log`、`.cfg`、`.conf`、`.jsonl`、`.svg` 等）；同时在 Python 与 CLI 忽略规则中严格屏蔽 `.agents/credentials`、`.env*`、`.netrc`、`.pgpass`、`.pypirc`、`secrets`、`api_key*`、`auth_token*`、`cookie*`、`id_rsa`、`id_ed25519` 及证书/密钥扩展名。
+- **命令轮询与长连接**：`read_command_job` 返回 `elapsed_seconds`、`timeout_seconds`、`remaining_seconds`、`stdout_chars`、`stderr_chars`、`suggested_poll_seconds`，并支持 `since_offset` 增量读取、缓冲式 spill 句柄及并发安全有界读取。可通过 `MCP_KEEP_ALIVE_SECONDS`（默认 `75`）配置 Uvicorn keep-alive。

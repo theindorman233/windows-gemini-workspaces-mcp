@@ -40,10 +40,18 @@ def connect(root: Path) -> sqlite3.Connection:
     return sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)
 
 
+_CLOUD_OFFLINE_ATTRS = getattr(stat, "FILE_ATTRIBUTE_OFFLINE", 0x1000) | 0x40000 | 0x400000
+
+
 def reparse(attributes: os.stat_result) -> bool:
     return stat.S_ISLNK(attributes.st_mode) or bool(
-        getattr(attributes, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        (getattr(attributes, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
+
+
+def offline_placeholder(attributes: os.stat_result) -> bool:
+    """Return True when a file carries Windows offline or on-demand cloud recall attributes."""
+    return bool((getattr(attributes, "st_file_attributes", 0) or 0) & _CLOUD_OFFLINE_ATTRS)
 
 
 def validate_root(root: Path) -> None:
@@ -77,7 +85,7 @@ def regular_file(target: Path) -> bool:
         attributes = target.lstat()
     except FileNotFoundError:
         return False
-    if not stat.S_ISREG(attributes.st_mode) or reparse(attributes) or attributes.st_nlink != 1:
+    if not stat.S_ISREG(attributes.st_mode) or reparse(attributes) or offline_placeholder(attributes) or attributes.st_nlink != 1:
         raise ValueError("expected a regular file with one link")
     return True
 

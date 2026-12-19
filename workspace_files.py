@@ -1,9 +1,10 @@
 import ctypes
-import ntpath
 import json
+import ntpath
 import os
 import re
 import stat
+import zlib
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path, PureWindowsPath
 
@@ -24,16 +25,83 @@ def load_workspaces() -> dict[str, Path]:
             return {str(k).strip(): Path(str(v)) for k, v in data.items() if str(k).strip()}
     return {"demo": Path.cwd()}
 
+
 WORKSPACES = load_workspaces()
-TEXT_SUFFIXES = frozenset(".md .txt .rst .tex .bib .csv .tsv .json .yaml .yml .toml .ini .py .ps1 .sh .js .mjs .cjs .ts .tsx .jsx .html .css .xml .sql .r .do .rs .go .java .kt .c .h .cpp .hpp .cs .vue .svelte".split())
+TEXT_SUFFIXES = frozenset(
+    ".md .txt .rst .tex .bib .csv .tsv .json .jsonl .ndjson .yaml .yml .toml .ini .cfg .conf "
+    ".py .ps1 .sh .bat .cmd .vbs .js .mjs .cjs .ts .tsx .jsx .html .css .xml .svg .sql .r .do "
+    ".rs .go .java .kt .c .h .cpp .hpp .cs .vue .svelte .log .lock .diff .patch .sty .cls .bst".split()
+)
+TEXT_FILENAMES = frozenset({
+    "license", "dockerfile", "makefile", ".gitignore", ".gitattributes", ".editorconfig",
+})
+ALLOWED_DOT_DIRS = frozenset({".agents"})
+ALLOWED_DOT_FILES = frozenset({".gitignore", ".gitattributes", ".editorconfig"})
+ALLOWED_AGENTS_DIRS = frozenset({
+    "handoffs", "rules", "skills", "plans", "workflows", "templates", "docs", "notes", "memory",
+})
+ALLOWED_AGENTS_ROOT_FILES = frozenset({"readme.md", "index.md", "agents.md"})
 PRIVATE_PARTS = {
     ".git", ".hg", ".svn", ".ssh", ".gnupg", ".aws", ".azure", ".venv",
-    "node_modules", "__pycache__", "captured_request.txt", "trace.jsonl",
+    ".kube", ".docker", ".npm", ".pypirc", ".config", ".local", ".cache",
+    ".netrc", ".pgpass", "venv", "credentials", "credential", "secrets", "secret",
+    "diagnostics", "node_modules", "__pycache__",
+    "captured_request.txt", "trace.jsonl", "capture_codex_request.py",
+    "id_rsa", "id_rsa.txt", "id_ed25519", "id_ed25519.txt",
 }
-PRIVATE_NAME = re.compile(r"(?:^|[._-])(?:credential[s]?|secret[s]?|password[s]?|token[s]?)(?:$|[._-])", re.I)
-MAX_TEXT_BYTES = 256 * 1024
-MAX_SNIPPET_CHARS = 4096
+PRIVATE_NAME = re.compile(
+    r"(?:^|[._-])(?:credential[s]?|secret[s]?|password[s]?|passwd|token[s]?"
+    r"|api[_-]?key[s]?|auth[_-]?token[s]?|oauth[_-]?token[s]?|cookie[s]?|keys)(?:$|[._-])"
+    r"|\.(?:pem|pfx|p12|kdbx|key|jks|keystore)$",
+    re.I,
+)
+MAX_TEXT_BYTES = 1024 * 1024
+MAX_READ_BYTES = MAX_TEXT_BYTES
+MAX_READ_LINES = 300
+MAX_SNIPPET_CHARS = 12288
+MAX_TOTAL_READ_CHARS = 28 * 1024
 SEARCH_SCAN_LIMIT = 64
+
+
+def is_allowed_text_name(filename: str) -> bool:
+    lowered = filename.casefold()
+    if lowered in TEXT_FILENAMES:
+        return True
+    return PureWindowsPath(filename).suffix.casefold() in TEXT_SUFFIXES
+
+
+def is_protected_part(part: str, *, is_leaf: bool = False) -> bool:
+    lowered = part.casefold()
+    if lowered in PRIVATE_PARTS or lowered.startswith(".env"):
+        return True
+    if PRIVATE_NAME.search(part):
+        return True
+    if lowered.startswith("."):
+        if is_leaf and lowered in ALLOWED_DOT_FILES:
+            return False
+        if not is_leaf and lowered in ALLOWED_DOT_DIRS:
+            return False
+        return True
+    return False
+
+
+def is_protected_rel_parts(parts: list[str] | tuple[str, ...], *, is_leaf: bool = True) -> bool:
+    if not parts:
+        return False
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
+        part_is_leaf = is_leaf and (idx == last_idx)
+        if is_protected_part(part, is_leaf=part_is_leaf):
+            return True
+        if part.casefold() == ".agents" and idx + 1 < len(parts):
+            child = parts[idx + 1].casefold()
+            child_is_leaf = is_leaf and (idx + 1 == last_idx)
+            if child_is_leaf:
+                if child not in ALLOWED_AGENTS_ROOT_FILES:
+                    return True
+            elif child not in ALLOWED_AGENTS_DIRS:
+                return True
+    return False
 
 
 def detect_newline(text: str) -> str:
@@ -61,11 +129,11 @@ def workspace_path(_store: Path, name: str) -> Path:
     parts = relative.split("/")
     for part in parts:
         if (not part or part != part.strip() or part.endswith(".") or reserved_windows_name(part)
-                or any(character in '<>:"\\|?*' or ord(character) < 32 for character in part)
-                or part.casefold() in PRIVATE_PARTS or part.casefold().startswith(".env")
-                or PRIVATE_NAME.search(part)):
+                or any(character in '<>:"\\|?*' or ord(character) < 32 for character in part)):
             raise ValueError("invalid or protected workspace path")
-    if PureWindowsPath(parts[-1]).suffix.casefold() not in TEXT_SUFFIXES:
+    if is_protected_rel_parts(parts, is_leaf=True):
+        raise ValueError("invalid or protected workspace path")
+    if not is_allowed_text_name(parts[-1]):
         raise ValueError("unsupported workspace text-file extension")
     return root.joinpath(*parts)
 
@@ -148,10 +216,22 @@ def search_workspace(store: Path, query: str, workspace: str = "", mode: str = "
     return {"hits": hits, "next": None}
 
 
-def read_workspace_ranges(store: Path, ranges: list[dict], *, reader=None) -> list[dict]:
+def _line_hash_tag(number: int, line: str) -> str:
+    tag = zlib.crc32(line.strip().encode("utf-8")) & 0xFF
+    return f"{number}:{tag:02x}|"
+
+
+def read_workspace_ranges(
+    store: Path,
+    ranges: list[dict],
+    *,
+    reader=None,
+    include_line_hashes: bool = False,
+) -> list[dict]:
     if not 1 <= len(ranges) <= 8:
         raise ValueError("request 1 to 8 file ranges")
     results = []
+    total_remaining = MAX_TOTAL_READ_CHARS
     with ExitStack() as stack:
         connection = None
         if reader is None:
@@ -159,35 +239,68 @@ def read_workspace_ranges(store: Path, ranges: list[dict], *, reader=None) -> li
             stack.enter_context(connection)
             connection.execute("BEGIN")
         for entry in ranges:
-            path, start, end = entry["path"], entry["start_line"], entry["end_line"]
+            path_name, start, end = entry["path"], entry["start_line"], entry["end_line"]
             column = entry.get("start_column", 1)
-            if not 1 <= start <= end or end - start >= 120 or column < 1:
-                raise ValueError("each range must contain 1 to 120 lines, numbered from 1")
-            content = reader(store, path) if reader is not None else exported_content(connection, path)
+            negative_mode = start < 0 and end < 0
+            if negative_mode:
+                if not start <= end or end - start >= MAX_READ_LINES or column != 1:
+                    raise ValueError(
+                        f"negative tail ranges must satisfy start_line <= end_line < 0 (at most {MAX_READ_LINES} lines, start_column=1)"
+                    )
+            elif not 1 <= start <= end or end - start >= MAX_READ_LINES or column < 1:
+                raise ValueError(f"each range must contain 1 to {MAX_READ_LINES} lines, numbered from 1")
+            content = reader(store, path_name) if reader is not None else exported_content(connection, path_name)
             lines = decode_text(content).splitlines(keepends=True) if content is not None else []
-            if column != 1 and (start > len(lines) or column > len(lines[start - 1])):
+            if negative_mode:
+                eff_start = max(1, len(lines) + start + 1)
+                eff_end = len(lines) + end + 1
+            else:
+                eff_start, eff_end = start, end
+            if column != 1 and (eff_start > len(lines) or column > len(lines[eff_start - 1])):
                 raise ValueError("start column is outside the requested line")
             show = []
-            remaining = MAX_SNIPPET_CHARS
+            range_budget = min(MAX_SNIPPET_CHARS, total_remaining)
+            remaining = range_budget
             last_line = None
             continuation = None
-            for number in range(start, min(end, len(lines)) + 1):
-                offset = column - 1 if number == start else 0
-                part = lines[number - 1][offset:]
-                if remaining:
-                    show.append(part[:remaining])
-                    last_line = number
-                if len(part) > remaining:
-                    continuation = {"path": path, "start_line": number, "start_column": offset + remaining + 1,
-                                    "end_line": end}
-                    break
-                remaining -= len(part)
-            results.append({"path": path, "version": digest(content) if content is not None else "missing",
-                            "start_line": start, "start_column": column, "end_line": last_line,
-                            "total_lines": len(lines), "text": "".join(show), "next": continuation,
-                            "truncated": continuation is not None})
+            if eff_end >= eff_start and eff_end >= 1 and eff_start <= len(lines):
+                for number in range(eff_start, min(eff_end, len(lines)) + 1):
+                    offset = column - 1 if number == eff_start else 0
+                    raw_part = lines[number - 1][offset:]
+                    prefix = _line_hash_tag(number, lines[number - 1]) if (include_line_hashes and offset == 0) else ""
+                    part = prefix + raw_part
+                    if remaining:
+                        show.append(part[:remaining])
+                        last_line = number
+                    if len(part) > remaining:
+                        if include_line_hashes and offset == 0 and remaining <= len(prefix):
+                            next_col = 1
+                        else:
+                            consumed_raw = max(0, remaining - len(prefix))
+                            next_col = offset + consumed_raw + 1
+                        continuation = {
+                            "path": path_name,
+                            "start_line": number,
+                            "start_column": next_col,
+                            "end_line": eff_end,
+                        }
+                        remaining = 0
+                        break
+                    remaining -= len(part)
+            consumed = range_budget - remaining
+            total_remaining = max(0, total_remaining - consumed)
+            results.append({
+                "path": path_name,
+                "version": digest(content) if content is not None else "missing",
+                "start_line": eff_start if negative_mode else start,
+                "start_column": column,
+                "end_line": last_line,
+                "total_lines": len(lines),
+                "text": "".join(show),
+                "next": continuation,
+                "truncated": continuation is not None,
+            })
     return results
-
 
 def propose_workspace_patch(store: Path, name: str, version: str, old_text: str, new_text: str) -> dict:
     from synthetic_edits import propose_edit

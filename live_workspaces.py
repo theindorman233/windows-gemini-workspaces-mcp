@@ -1,8 +1,9 @@
+import base64
+import ctypes
 import difflib
 import json
 import os
 import re
-import shutil
 import secrets
 import stat
 import subprocess
@@ -14,30 +15,22 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from synthetic_edits import (
-    atomic_write, connect, decode_text, digest, local_action, read_bytes, regular_file, reparse, validate_root,
+    atomic_write, connect, decode_text, digest, local_action, offline_placeholder, read_bytes, regular_file, reparse,
+    validate_root,
 )
 from workspace_files import (
-    EDIT_SETTINGS, MAX_TEXT_BYTES, PRIVATE_NAME, PRIVATE_PARTS, TEXT_SUFFIXES, WORKSPACES,
-    detect_newline, normalize_newlines, replace_preserving_acl, resolve_workspace_target,
+    ALLOWED_DOT_DIRS, ALLOWED_DOT_FILES, EDIT_SETTINGS, MAX_READ_BYTES, MAX_TEXT_BYTES,
+    PRIVATE_NAME, PRIVATE_PARTS, TEXT_FILENAMES, TEXT_SUFFIXES, WORKSPACES,
+    detect_newline, is_allowed_text_name, is_protected_part, is_protected_rel_parts,
+    normalize_newlines, replace_preserving_acl, resolve_workspace_target,
     windows_path_guard, workspace_path,
 )
 
 
-def _resolve_tool(env_var: str, exe_names: tuple[str, ...], fallback: Path) -> Path:
-    configured = os.environ.get(env_var, "").strip()
-    if configured:
-        return Path(configured)
-    for name in exe_names:
-        found = shutil.which(name)
-        if found:
-            return Path(found)
-    return fallback
-
-_TOOLS_BIN = Path.home() / "Tools" / "bin"
-EVERYTHING = _resolve_tool("MCP_ES_PATH", ("es.exe", "es"), _TOOLS_BIN / "es.exe")
-RIPGREP = _resolve_tool("MCP_RG_PATH", ("rg.exe", "rg"), _TOOLS_BIN / "rg.exe")
-AST_GREP = _resolve_tool("MCP_AST_GREP_PATH", ("ast-grep.exe", "sg.exe", "ast-grep"), _TOOLS_BIN / "ast-grep.exe")
-GIT = _resolve_tool("MCP_GIT_PATH", ("git.exe", "git"), Path("C:/Program Files/Git/cmd/git.exe"))
+EVERYTHING = Path.home() / "Tools" / "bin" / "es.exe"
+RIPGREP = EVERYTHING.with_name("rg.exe")
+AST_GREP = EVERYTHING.with_name("ast-grep.exe")
+GIT = Path("C:/Program Files/Git/cmd/git.exe")
 CONTENT_SCAN_LIMIT = 2048
 CONTENT_SCAN_SECONDS = 5
 GIT_OUTPUT_CHARS = 8000
@@ -45,11 +38,40 @@ AST_RESULT_BYTES = 4 * 1024 * 1024
 GIT_OPERATIONS = frozenset({"status", "log", "diff"})
 AST_LANGUAGES = frozenset(
     "python javascript typescript tsx go rust java kotlin c cpp csharp php ruby bash yaml json html css".split())
+LIST_DIR_SECONDS = 4.0
+FIND_FILES_SECONDS = 8.0
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 EVERYTHING_LIMIT = 512
-EVERYTHING_EXCLUDES = ("!\\.", "!\\node_modules\\", "!\\diagnostics\\", "!\\__pycache__\\")
-RG_IGNORE_GLOBS = ("!.git", "!node_modules", "!diagnostics", "!__pycache__", "!.venv", "!venv", "!dist", "!build")
+EVERYTHING_EXCLUDES = (
+    "!\\.git\\", "!\\.hg\\", "!\\.svn\\", "!\\.ssh\\", "!\\.gnupg\\", "!\\.aws\\",
+    "!\\.azure\\", "!\\.venv\\", "!\\.kube\\", "!\\.docker\\", "!\\.npm\\", "!\\.config\\",
+    "!\\.local\\", "!\\.cache\\", "!\\.agents\\credentials\\",
+    "!\\credentials\\", "!\\credential\\", "!\\secrets\\", "!\\secret\\",
+    "!\\node_modules\\", "!\\diagnostics\\", "!\\__pycache__\\",
+    "!\\venv\\", "!\\dist\\", "!\\build\\", "!\\target\\", "!\\coverage\\", "!\\site-packages\\", "!\\out\\",
+    "!.env*", "!.netrc", "!.pgpass", "!.pypirc",
+    "!*.pem", "!*.pfx", "!*.p12", "!*.kdbx", "!*.key", "!*.jks", "!*.keystore",
+    "!id_rsa", "!id_ed25519",
+)
+RG_IGNORE_GLOBS = (
+    "!.git", "!.hg", "!.svn", "!.ssh", "!.gnupg", "!.aws", "!.azure", "!.venv",
+    "!.env*", "!.netrc", "!.pgpass", "!.pypirc",
+    "!.agents/credentials", "!credentials", "!credential", "!secrets", "!secret",
+    "!*.pem", "!*.pfx", "!*.p12", "!*.kdbx", "!*.key", "!*.jks", "!*.keystore",
+    "!id_rsa", "!id_ed25519",
+    "!node_modules", "!diagnostics", "!__pycache__", "!venv",
+    "!dist", "!build", "!target", "!coverage", "!site-packages", "!out",
+)
+AST_IGNORE_GLOBS = (
+    "!**/.git/**", "!**/.venv/**", "!**/.env*", "!**/.netrc", "!**/.pgpass", "!**/.pypirc",
+    "!**/.agents/credentials/**", "!**/credentials/**", "!**/credential/**", "!**/secrets/**", "!**/secret/**",
+    "!**/diagnostics/**", "!**/venv/**", "!**/node_modules/**", "!**/__pycache__/**",
+    "!**/dist/**", "!**/build/**", "!**/target/**", "!**/coverage/**", "!**/site-packages/**", "!**/out/**",
+    "!**/*.pem", "!**/*.pfx", "!**/*.p12", "!**/*.kdbx", "!**/*.key", "!**/*.jks", "!**/*.keystore",
+    "!**/id_rsa", "!**/id_ed25519",
+)
 LIST_DIR_SKIP_NAMES = frozenset({
-    "node_modules", "__pycache__", "diagnostics", "venv",
+    "node_modules", "__pycache__", "diagnostics", "venv", "dist", "build", "target", "coverage", "site-packages", "out",
     "captured_request.txt", "trace.jsonl", "capture_codex_request.py", "id_rsa.txt", "id_ed25519.txt",
 })
 MAX_DIRECT_BACKUPS = 200
@@ -58,14 +80,244 @@ DRIVE_PATH = re.compile(
 )
 BATCH_SCOPE = "live-workspace-batch-v1"
 EDIT_SCOPE = "live-workspace-edit-v1"
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.TerminateJobObject.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+else:
+    _kernel32 = None
+
+
+def _create_and_assign_job_object(process: subprocess.Popen) -> int | None:
+    if os.name != "nt" or _kernel32 is None:
+        return None
+    proc_handle = getattr(process, "_handle", None)
+    if not proc_handle:
+        return None
+    h_job = None
+    try:
+        h_job = _kernel32.CreateJobObjectW(None, None)
+        if not h_job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = _kernel32.SetInformationJobObject(
+            h_job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            _kernel32.CloseHandle(h_job)
+            return None
+        assigned = _kernel32.AssignProcessToJobObject(h_job, wintypes.HANDLE(int(proc_handle)))
+        if not assigned:
+            _kernel32.CloseHandle(h_job)
+            return None
+        return int(h_job)
+    except Exception:
+        if h_job:
+            try:
+                _kernel32.CloseHandle(h_job)
+            except Exception:
+                pass
+        return None
+
+
+def _close_job_object(job_handle: int | None) -> None:
+    if os.name != "nt" or _kernel32 is None or not job_handle:
+        return
+    try:
+        _kernel32.CloseHandle(wintypes.HANDLE(job_handle))
+    except Exception:
+        pass
+
+
+def _terminate_and_close_job_object(job_handle: int | None) -> bool:
+    if os.name != "nt" or _kernel32 is None or not job_handle:
+        return False
+    terminated = False
+    try:
+        terminated = bool(_kernel32.TerminateJobObject(wintypes.HANDLE(job_handle), 1))
+    except Exception:
+        terminated = False
+    finally:
+        _close_job_object(job_handle)
+    return terminated
+
+
+def terminate_process_tree(
+    pid: int,
+    *,
+    job_handle: int | None = None,
+    process: subprocess.Popen | None = None,
+) -> None:
+    terminated_by_job = False
+    if job_handle is not None:
+        terminated_by_job = _terminate_and_close_job_object(job_handle)
+    if pid == os.getpid() or pid <= 0:
+        return
+    if terminated_by_job:
+        return
+    try:
+        if os.name == "nt":
+            res = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if res.returncode != 0 and process is not None and process.poll() is None:
+                process.kill()
+        else:
+            os.kill(pid, 9)
+    except (OSError, subprocess.SubprocessError):
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+
+def _run_cli(
+    arguments: list[str],
+    *,
+    timeout: float,
+    input_bytes: bytes | None = None,
+    check: bool = False,
+) -> subprocess.CompletedProcess:
+    """Run a CLI tool with DEVNULL stdin, no console window, and process-tree cleanup on timeout."""
+    if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
+        kwargs: dict = {
+            "capture_output": True,
+            "timeout": timeout,
+            "check": check,
+            "creationflags": CREATE_NO_WINDOW,
+        }
+        if input_bytes is not None:
+            kwargs["input"] = input_bytes
+        else:
+            kwargs["stdin"] = subprocess.DEVNULL
+        return subprocess.run(arguments, **kwargs)
+
+    proc = subprocess.Popen(
+        arguments,
+        stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    job_handle = _create_and_assign_job_object(proc)
+    terminated = False
+    try:
+        try:
+            stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            terminate_process_tree(proc.pid, job_handle=job_handle, process=proc)
+            terminated = True
+            try:
+                stdout, stderr = proc.communicate(timeout=1)
+            except subprocess.SubprocessError:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.SubprocessError:
+                    pass
+                stdout, stderr = b"", b""
+            raise subprocess.TimeoutExpired(arguments, timeout, output=stdout, stderr=stderr) from None
+    except BaseException:
+        if not terminated:
+            terminate_process_tree(proc.pid, job_handle=job_handle, process=proc)
+            terminated = True
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        raise
+    finally:
+        if not terminated:
+            _close_job_object(job_handle)
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, arguments, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(arguments, proc.returncode, stdout, stderr)
 
 
 def live_target(store: Path, path: str) -> Path:
     target = resolve_workspace_target(store, path)
     parts = path.split("/")[1:]
-    if any(part.startswith(".") for part in parts) or any(part.casefold() in {
-        "diagnostics", "capture_codex_request.py", "id_rsa.txt", "id_ed25519.txt",
-    } for part in parts):
+    if is_protected_rel_parts(parts):
         raise ValueError("protected workspace path")
     return target
 
@@ -132,23 +384,32 @@ def normalize_rel_dir(directory: str) -> str:
 
 
 def read_live(store: Path, path: str) -> bytes | None:
-    live_target(store, path)
-    with windows_path_guard(store, path, share_delete=False) as target:
+    try:
         live_target(store, path)
-        return read_bytes(target, MAX_TEXT_BYTES)
+    except FileNotFoundError:
+        workspace_path(store, path)
+        if is_protected_rel_parts(path.split("/")[1:]):
+            raise ValueError("protected workspace path") from None
+        return None
+    try:
+        with windows_path_guard(store, path, share_delete=False) as target:
+            live_target(store, path)
+            return read_bytes(target, MAX_TEXT_BYTES)
+    except FileNotFoundError:
+        return None
 
 
-def _rg_find_candidates(root: Path) -> list[str]:
+def _rg_find_candidates(root: Path, *, timeout: float = 5.0) -> list[str]:
     arguments = [str(RIPGREP), "--no-config", "--files", "--no-follow", "--color=never"]
     for glob in RG_IGNORE_GLOBS:
         arguments.extend(["-g", glob])
     arguments.extend(["--", str(root)])
     try:
-        result = subprocess.run(arguments, capture_output=True, timeout=5)
+        result = _run_cli(arguments, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
-        raise ValueError("Everything is unavailable or did not finish within five seconds") from None
+        raise ValueError(f"ripgrep is unavailable or did not finish within {timeout:g} seconds") from None
     if result.returncode not in {0, 1} and not result.stdout:
-        raise ValueError("Everything is unavailable or did not finish within five seconds")
+        raise ValueError(f"ripgrep is unavailable or did not finish within {timeout:g} seconds")
     return result.stdout.decode("utf-8", errors="replace").splitlines()
 
 
@@ -161,11 +422,12 @@ def find_files(store: Path, workspace: str, query: str, limit: int = 20) -> dict
     pattern = "".join(f"\\x{{{ord(char):x}}}" for char in query)
     candidates = None
     truncated_by_backend = False
+    deadline = time.monotonic() + FIND_FILES_SECONDS
     try:
-        result = subprocess.run(
+        result = _run_cli(
             [str(EVERYTHING), "-n", str(EVERYTHING_LIMIT), *EVERYTHING_EXCLUDES,
              "-path", f"{root}\\", "/a-d", "nopath:", "-regex", pattern],
-            capture_output=True, timeout=5, check=True,
+            timeout=5, check=True,
         )
         try:
             candidates = result.stdout.decode("utf-8-sig").splitlines()
@@ -173,7 +435,8 @@ def find_files(store: Path, workspace: str, query: str, limit: int = 20) -> dict
             raise ValueError("Everything returned non-UTF-8 paths") from None
         truncated_by_backend = len(candidates) == EVERYTHING_LIMIT
     except (OSError, subprocess.SubprocessError):
-        candidates = _rg_find_candidates(root)
+        remaining = max(1.0, min(5.0, deadline - time.monotonic()))
+        candidates = _rg_find_candidates(root, timeout=remaining)
     hits = []
     for candidate in candidates:
         try:
@@ -201,10 +464,10 @@ def scan_content_chunk(documents: list[tuple[str, list[str]]], query: str, limit
         starts.append(len(lines))
         lines.extend(document)
     try:
-        result = subprocess.run(
+        result = _run_cli(
             [str(RIPGREP), "--no-config", "--text", "--fixed-strings", "--ignore-case", "--line-number",
              "--no-heading", "--color=never", "--max-count", str(limit), "-e", query, "--", "-"],
-            input=("\n".join(lines) + "\n").encode("utf-8"), capture_output=True, timeout=timeout,
+            input_bytes=("\n".join(lines) + "\n").encode("utf-8"), timeout=timeout,
         )
     except OSError:
         raise ValueError("ripgrep is unavailable") from None
@@ -274,12 +537,12 @@ def _search_content_fallback(store: Path, prefix: str, folder: Path, query: str,
                         path = f"{parent_key}/{entry.name}"
                         try:
                             if entry.is_dir(follow_symlinks=False):
-                                if entry.name.casefold() in LIST_DIR_SKIP_NAMES:
+                                if entry.name.casefold() in LIST_DIR_SKIP_NAMES or is_protected_part(entry.name, is_leaf=False):
                                     continue
                                 live_target(store, f"{path}/search-scope-check.txt")
                                 pending.append((path, Path(entry.path)))
                                 continue
-                            if Path(entry.name).suffix.casefold() not in TEXT_SUFFIXES:
+                            if not is_allowed_text_name(entry.name):
                                 continue
                             content = read_live(store, path)
                             if not content:
@@ -300,6 +563,38 @@ def _search_content_fallback(store: Path, prefix: str, folder: Path, query: str,
     return {"hits": hits[:limit], "truncated": truncated or len(hits) > limit, "skipped": skipped}
 
 
+MAX_RG_EVENT_BYTES = 16 * 1024 * 1024
+
+
+def _rg_max_filesize_arg() -> str:
+    if MAX_READ_BYTES % (1024 * 1024) == 0:
+        return f"{max(1, MAX_READ_BYTES // (1024 * 1024))}M"
+    return str(MAX_READ_BYTES)
+
+
+def _decode_rg_field(obj: dict) -> bytes:
+    if "text" in obj:
+        return str(obj["text"]).encode("utf-8")
+    if "bytes" in obj:
+        return base64.b64decode(obj["bytes"])
+    return b""
+
+
+def _center_rg_match_snippet(raw_bytes: bytes, submatches: list) -> str:
+    clean_bytes = raw_bytes.rstrip(b"\r\n")
+    char_start = 0
+    if submatches and isinstance(submatches[0], dict):
+        try:
+            byte_start = int(submatches[0].get("start", 0))
+        except (TypeError, ValueError):
+            byte_start = 0
+        byte_start = max(0, min(len(clean_bytes), byte_start))
+        char_start = len(clean_bytes[:byte_start].decode("utf-8", errors="replace"))
+    clean_text = clean_bytes.decode("utf-8", errors="replace")
+    start = max(0, char_start - 100)
+    return clean_text[start:start + 400]
+
+
 def search_content(store: Path, workspace: str, query: str, directory: str = "", limit: int = 20) -> dict:
     if workspace not in WORKSPACES or not valid_limit(limit):
         raise ValueError("choose a workspace and a limit of 1 to 50")
@@ -315,57 +610,131 @@ def search_content(store: Path, workspace: str, query: str, directory: str = "",
         return _search_content_fallback(store, prefix, folder, query, limit)
 
     arguments = [
-        str(RIPGREP), "--no-config", "--no-follow", "--max-filesize", "256K",
-        "--line-number", "--no-heading", "--with-filename", "--null",
-        "--color=never", "--fixed-strings", "--ignore-case",
+        str(RIPGREP), "--no-config", "--no-follow", "--max-filesize", _rg_max_filesize_arg(),
+        "--json", "--color=never", "--fixed-strings", "--ignore-case", "--max-count", str(limit + 1),
     ]
     for glob in RG_IGNORE_GLOBS:
         arguments.extend(["-g", glob])
     arguments.extend(["-e", query, "--", str(folder)])
+
     try:
-        result = subprocess.run(arguments, capture_output=True, timeout=CONTENT_SCAN_SECONDS)
+        proc = subprocess.Popen(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=CREATE_NO_WINDOW,
+        )
     except OSError:
         return _search_content_fallback(store, prefix, folder, query, limit)
-    except subprocess.TimeoutExpired:
-        return {"hits": [], "truncated": True, "skipped": 0}
-    if result.returncode not in {0, 1} and not result.stdout:
-        raise ValueError("ripgrep could not search the requested text")
+
+    job_handle = _create_and_assign_job_object(proc)
+    timed_out = threading.Event()
+    stderr_buf: list[bytes] = []
+
+    def _drain_err() -> None:
+        assert proc.stderr is not None
+        total = 0
+        try:
+            while True:
+                data = proc.stderr.read(4096)
+                if not data:
+                    break
+                if total < 4096:
+                    keep = data[:4096 - total]
+                    stderr_buf.append(keep)
+                    total += len(keep)
+        except OSError:
+            pass
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        terminate_process_tree(proc.pid, job_handle=job_handle, process=proc)
+
+    err_thread = threading.Thread(target=_drain_err, daemon=True)
+    err_thread.start()
+    timer = threading.Timer(CONTENT_SCAN_SECONDS, _on_timeout)
+    timer.daemon = True
+    timer.start()
 
     root = WORKSPACES[workspace]
-    hits = []
+    hits: list[dict] = []
     skipped = 0
     truncated = False
     validated_files: dict[str, str | None] = {}
-    for record in result.stdout.decode("utf-8", errors="replace").splitlines():
-        raw_path, sep, rest = record.partition("\x00")
-        if not sep:
-            continue
-        num_str, num_sep, line_text = rest.partition(":")
-        if not num_sep or not num_str.isdigit():
-            continue
-        if raw_path not in validated_files:
+    stopped_early = False
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw_line = proc.stdout.readline(MAX_RG_EVENT_BYTES + 1)
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_RG_EVENT_BYTES:
+                while raw_line and not raw_line.endswith(b"\n"):
+                    raw_line = proc.stdout.readline(65536)
+                skipped += 1
+                continue
             try:
-                target = Path(raw_path)
-                key = f"{workspace}/{target.relative_to(root).as_posix()}"
-                if live_target(store, key) != target or not regular_file(target):
+                event = json.loads(raw_line)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                skipped += 1
+                continue
+            if event.get("type") != "match":
+                continue
+            data = event.get("data") or {}
+            path_obj = data.get("path") or {}
+            raw_path = _decode_rg_field(path_obj).decode("utf-8", errors="replace")
+            if not raw_path:
+                continue
+            if raw_path not in validated_files:
+                try:
+                    target = Path(raw_path)
+                    key = f"{workspace}/{target.relative_to(root).as_posix()}"
+                    if live_target(store, key) != target or not regular_file(target):
+                        validated_files[raw_path] = None
+                        skipped += 1
+                        continue
+                    validated_files[raw_path] = key
+                except (OSError, ValueError):
                     validated_files[raw_path] = None
                     skipped += 1
                     continue
-                validated_files[raw_path] = key
-            except (OSError, ValueError):
-                validated_files[raw_path] = None
-                skipped += 1
+            key = validated_files[raw_path]
+            if key is None:
                 continue
-        key = validated_files[raw_path]
-        if key is None:
-            continue
-        if len(hits) >= limit:
-            truncated = True
-            break
-        clean_text = line_text.rstrip("\r\n")
-        match = re.search(re.escape(query), clean_text, re.IGNORECASE)
-        start = max(0, match.start() - 100) if match else 0
-        hits.append({"path": key, "line": int(num_str), "text": clean_text[start:start + 400]})
+            if len(hits) >= limit:
+                truncated = True
+                stopped_early = True
+                break
+            line_no = data.get("line_number")
+            if not isinstance(line_no, int):
+                continue
+            raw_bytes = _decode_rg_field(data.get("lines") or {})
+            snippet = _center_rg_match_snippet(raw_bytes, data.get("submatches") or [])
+            hits.append({"path": key, "line": line_no, "text": snippet})
+    finally:
+        timer.cancel()
+        if stopped_early or proc.poll() is None:
+            terminate_process_tree(proc.pid, job_handle=job_handle, process=proc)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.SubprocessError:
+            pass
+        _close_job_object(job_handle)
+        err_thread.join(timeout=1.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    if timed_out.is_set():
+        return {"hits": hits[:limit], "truncated": True, "skipped": skipped}
+    if not stopped_early and proc.returncode not in {0, 1} and not hits and stderr_buf:
+        raise ValueError("ripgrep could not search the requested text")
+
     if not truncated and CONTENT_SCAN_LIMIT < 2048:
         seen = 0
         try:
@@ -379,64 +748,157 @@ def search_content(store: Path, workspace: str, query: str, directory: str = "",
             pass
     return {"hits": hits[:limit], "truncated": truncated, "skipped": skipped}
 
-
-def list_dir(workspace: str, directory: str = "", depth: int = 2, limit: int = 100) -> dict:
+def list_dir(
+    workspace: str,
+    directory: str = "",
+    depth: int = 2,
+    limit: int = 100,
+    after_path: str = "",
+    sort: str = "name",
+) -> dict:
     if workspace not in WORKSPACES:
         raise ValueError("choose a valid workspace")
     if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= 5:
         raise ValueError("depth must be an integer between 1 and 5")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
         raise ValueError("limit must be an integer between 1 and 500")
+    if sort not in {"name", "mtime"}:
+        raise ValueError("sort must be 'name' or 'mtime'")
+    if not isinstance(after_path, str) or len(after_path) > 1100:
+        raise ValueError("invalid after_path cursor")
     directory = normalize_rel_dir(directory)
     prefix = f"{workspace}/{directory}" if directory else workspace
     try:
         folder = live_target(Path(), f"{prefix}/list-dir-check.txt").parent
     except OSError:
         raise ValueError("workspace directory is unavailable") from None
-    entries = []
+    entries: list[dict] = []
     truncated = False
-    queue: deque[tuple[str, Path, int]] = deque([(prefix, folder, 1)])
-    while queue and not truncated:
-        parent_key, parent_path, level = queue.popleft()
-        try:
-            with os.scandir(parent_path) as it:
-                items = sorted(it, key=lambda e: e.name.casefold())
-        except OSError:
-            continue
-        for entry in items:
-            name = entry.name
-            lowered = name.casefold()
-            if (name.startswith(".") or lowered in LIST_DIR_SKIP_NAMES
-                    or lowered in PRIVATE_PARTS or PRIVATE_NAME.search(name)):
-                continue
+    deadline = time.monotonic() + LIST_DIR_SECONDS
+    after_cf = after_path.replace("\\", "/").strip("/").casefold() if after_path else ""
+
+    if sort == "name":
+        def _walk(parent_key: str, parent_path: Path, level: int) -> None:
+            nonlocal truncated
+            if truncated or time.monotonic() >= deadline:
+                truncated = True
+                return
             try:
-                attrs = entry.stat(follow_symlinks=False)
+                with os.scandir(parent_path) as it:
+                    items = sorted(it, key=lambda e: e.name.casefold())
             except OSError:
-                continue
-            if reparse(attrs):
-                continue
-            entry_key = f"{parent_key}/{name}"
-            if stat.S_ISDIR(attrs.st_mode):
-                if len(entries) >= limit:
+                return
+            for entry in items:
+                if truncated or time.monotonic() >= deadline:
                     truncated = True
-                    break
-                entries.append({"path": entry_key, "kind": "dir", "size": None})
-                if level < depth:
-                    queue.append((entry_key, Path(entry.path), level + 1))
-            elif stat.S_ISREG(attrs.st_mode):
-                if attrs.st_nlink > 1:
+                    return
+                name = entry.name
+                lowered = name.casefold()
+                if lowered in LIST_DIR_SKIP_NAMES:
+                    continue
+                entry_key = f"{parent_key}/{name}"
+                entry_cf = entry_key.casefold()
+                try:
+                    attrs = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if reparse(attrs) or offline_placeholder(attrs):
+                    continue
+                is_dir = stat.S_ISDIR(attrs.st_mode)
+                is_reg = stat.S_ISREG(attrs.st_mode)
+                if not is_dir and not is_reg:
+                    continue
+                if is_protected_rel_parts(entry_key.split("/")[1:], is_leaf=not is_dir):
+                    continue
+                if is_reg and attrs.st_nlink > 1:
+                    continue
+                if after_cf and entry_cf <= after_cf:
+                    if is_dir and level < depth and after_cf.startswith(entry_cf + "/"):
+                        _walk(entry_key, Path(entry.path), level + 1)
                     continue
                 if len(entries) >= limit:
                     truncated = True
+                    return
+                entries.append({
+                    "path": entry_key,
+                    "kind": "dir" if is_dir else "file",
+                    "size": None if is_dir else attrs.st_size,
+                })
+                if is_dir and level < depth:
+                    _walk(entry_key, Path(entry.path), level + 1)
+
+        _walk(prefix, folder, 1)
+    else:
+        collected: list[tuple[float, str, dict]] = []
+        queue: deque[tuple[str, Path, int]] = deque([(prefix, folder, 1)])
+        while queue:
+            if time.monotonic() >= deadline:
+                truncated = True
+                break
+            parent_key, parent_path, level = queue.popleft()
+            try:
+                with os.scandir(parent_path) as it:
+                    items = list(it)
+            except OSError:
+                continue
+            for entry in items:
+                if time.monotonic() >= deadline:
+                    truncated = True
                     break
-                entries.append({"path": entry_key, "kind": "file", "size": attrs.st_size})
-    return {
+                name = entry.name
+                lowered = name.casefold()
+                if lowered in LIST_DIR_SKIP_NAMES:
+                    continue
+                try:
+                    attrs = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if reparse(attrs) or offline_placeholder(attrs):
+                    continue
+                is_dir = stat.S_ISDIR(attrs.st_mode)
+                is_reg = stat.S_ISREG(attrs.st_mode)
+                if not is_dir and not is_reg:
+                    continue
+                entry_key = f"{parent_key}/{name}"
+                if is_protected_rel_parts(entry_key.split("/")[1:], is_leaf=not is_dir):
+                    continue
+                if is_reg and attrs.st_nlink > 1:
+                    continue
+                collected.append((
+                    attrs.st_mtime,
+                    entry_key.casefold(),
+                    {
+                        "path": entry_key,
+                        "kind": "dir" if is_dir else "file",
+                        "size": None if is_dir else attrs.st_size,
+                        "mtime": round(attrs.st_mtime, 3),
+                    },
+                ))
+                if is_dir and level < depth:
+                    queue.append((entry_key, Path(entry.path), level + 1))
+        collected.sort(key=lambda item: (-item[0], item[1]))
+        if after_cf:
+            found_idx = None
+            for idx, (_, key_cf, _) in enumerate(collected):
+                if key_cf == after_cf:
+                    found_idx = idx
+                    break
+            if found_idx is None:
+                raise ValueError("pagination cursor entry no longer exists; retry from start")
+            collected = collected[found_idx + 1:]
+        if len(collected) > limit:
+            truncated = True
+        entries = [item[2] for item in collected[:limit]]
+
+    result = {
         "workspace": workspace,
         "directory": directory,
-        "entries": entries[:limit],
+        "entries": entries,
         "truncated": truncated,
     }
-
+    if truncated and entries:
+        result["next_after_path"] = entries[-1]["path"]
+    return result
 
 def git_query(store: Path, workspace: str, operation: str = "status", directory: str = "",
               path: str = "", limit: int = 20) -> dict:
@@ -467,7 +929,7 @@ def git_query(store: Path, workspace: str, operation: str = "status", directory:
         else:
             arguments += ["log", "--oneline", f"--max-count={limit}"]
     try:
-        result = subprocess.run(arguments, capture_output=True, timeout=5)
+        result = _run_cli(arguments, timeout=5)
     except (OSError, subprocess.SubprocessError):
         raise ValueError("git did not finish within five seconds") from None
     if result.returncode != 0:
@@ -476,6 +938,14 @@ def git_query(store: Path, workspace: str, operation: str = "status", directory:
     output = result.stdout.decode("utf-8", errors="replace")
     return {"operation": operation, "output": output[:GIT_OUTPUT_CHARS],
             "truncated": len(output) > GIT_OUTPUT_CHARS}
+
+
+def _center_ast_snippet(lines_text: str, col: int) -> str:
+    raw_bytes = lines_text.encode("utf-8", errors="replace")
+    byte_col = max(0, min(len(raw_bytes), int(col))) if col > 0 else 0
+    char_col = len(raw_bytes[:byte_col].decode("utf-8", errors="replace"))
+    start = max(0, char_col - 100)
+    return lines_text[start:start + 400]
 
 
 def search_ast(store: Path, workspace: str, pattern: str, language: str, directory: str = "",
@@ -492,48 +962,151 @@ def search_ast(store: Path, workspace: str, pattern: str, language: str, directo
         folder = live_target(store, f"{prefix}/ast-scope-check.txt").parent
     except OSError:
         raise ValueError("workspace directory is unavailable") from None
+    arguments = [str(AST_GREP), "run", "--pattern", pattern, "--lang", language, "--json=stream"]
+    for glob in AST_IGNORE_GLOBS:
+        arguments.extend(["--globs", glob])
+    arguments.extend(["--", str(folder)])
+
     try:
-        result = subprocess.run([str(AST_GREP), "run", "--pattern", pattern, "--lang", language,
-                                 "--json=compact", "--", str(folder)], capture_output=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError("ast-grep did not finish within five seconds") from None
-    if result.returncode not in {0, 1}:
-        detail = DRIVE_PATH.sub("<path>", result.stderr.decode("utf-8", errors="replace").strip())[:200]
-        raise ValueError(f"ast-grep rejected the query: {detail}")
-    if len(result.stdout) > AST_RESULT_BYTES:
-        raise ValueError("too many structural matches; narrow the directory")
-    try:
-        matches = json.loads(result.stdout.decode("utf-8") or "[]")
-        if not isinstance(matches, list):
-            raise ValueError
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise ValueError("ast-grep returned unreadable output") from None
-    root = WORKSPACES[workspace]
-    hits, skipped, truncated = [], 0, False
-    for match in matches:
+        proc = subprocess.Popen(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except OSError:
+        raise ValueError("ast-grep is unavailable") from None
+
+    job_handle = _create_and_assign_job_object(proc)
+    timed_out = threading.Event()
+    stderr_buf: list[bytes] = []
+
+    def _drain_err() -> None:
+        assert proc.stderr is not None
+        total = 0
         try:
-            target = Path(match["file"])
-            key = f"{workspace}/{target.relative_to(root).as_posix()}"
-            if live_target(store, key) != target or not regular_file(target):
+            while True:
+                data = proc.stderr.read(4096)
+                if not data:
+                    break
+                if total < 4096:
+                    keep = data[:4096 - total]
+                    stderr_buf.append(keep)
+                    total += len(keep)
+        except OSError:
+            pass
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        terminate_process_tree(proc.pid, job_handle=job_handle, process=proc)
+
+    err_thread = threading.Thread(target=_drain_err, daemon=True)
+    err_thread.start()
+    timer = threading.Timer(5.0, _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    root = WORKSPACES[workspace]
+    hits: list[dict] = []
+    skipped = 0
+    truncated = False
+    stopped_early = False
+    total_bytes = 0
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw_line = proc.stdout.readline(MAX_RG_EVENT_BYTES + 1)
+            if not raw_line:
+                break
+            total_bytes += len(raw_line)
+            if total_bytes > AST_RESULT_BYTES:
+                truncated = True
+                stopped_early = True
+                break
+            if len(raw_line) > MAX_RG_EVENT_BYTES:
+                while raw_line and not raw_line.endswith(b"\n"):
+                    raw_line = proc.stdout.readline(65536)
                 skipped += 1
                 continue
-            line = match["range"]["start"]["line"] + 1
-            text = str(match["lines"])[:400]
-        except (OSError, ValueError, KeyError, TypeError, IndexError):
-            skipped += 1
-            continue
-        if len(hits) >= limit:
-            truncated = True
-            continue
-        hits.append({"path": key, "line": line, "text": text})
-    warning = DRIVE_PATH.sub("<path>", result.stderr.decode("utf-8", errors="replace").strip())[:200]
+            if not raw_line.strip():
+                continue
+            try:
+                match = json.loads(raw_line.decode("utf-8"))
+                if not isinstance(match, dict):
+                    skipped += 1
+                    continue
+                target = Path(match["file"])
+                key = f"{workspace}/{target.relative_to(root).as_posix()}"
+                if live_target(store, key) != target or not regular_file(target):
+                    skipped += 1
+                    continue
+                if target.stat().st_size > MAX_READ_BYTES:
+                    skipped += 1
+                    continue
+                start_pos = match["range"]["start"]
+                line = int(start_pos["line"]) + 1
+                col = int(start_pos.get("column", 0))
+                snip = _center_ast_snippet(str(match["lines"]), col)
+            except (OSError, ValueError, KeyError, TypeError, IndexError, UnicodeDecodeError):
+                skipped += 1
+                continue
+            if len(hits) >= limit:
+                truncated = True
+                stopped_early = True
+                break
+            hits.append({"path": key, "line": line, "text": snip})
+    finally:
+        timer.cancel()
+        if stopped_early or proc.poll() is None:
+            terminate_process_tree(proc.pid, job_handle=job_handle, process=proc)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.SubprocessError:
+            pass
+        _close_job_object(job_handle)
+        err_thread.join(timeout=1.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    if timed_out.is_set():
+        raise ValueError("ast-grep did not finish within five seconds")
+    if not stopped_early and proc.returncode not in {0, 1} and not hits:
+        detail = DRIVE_PATH.sub("<path>", b"".join(stderr_buf).decode("utf-8", errors="replace").strip())[:200]
+        raise ValueError(f"ast-grep rejected the query: {detail}")
+    warning = DRIVE_PATH.sub("<path>", b"".join(stderr_buf).decode("utf-8", errors="replace").strip())[:200]
     return {"hits": hits, "truncated": truncated, "skipped": skipped, "warning": warning}
 
-
-    return {"freshness": freshness, "columns": columns,
-            "rows": [[None if value is None else str(value)[:QUERY_CELL_CHARS] for value in row]
-                     for row in rows[:limit]],
-            "truncated": len(rows) > limit}
+def _closest_match_hint(original: str, needle: str) -> str:
+    orig_lines = original.splitlines()
+    needle_lines = needle.splitlines()
+    if not orig_lines or not needle_lines:
+        return ""
+    window = max(1, min(len(needle_lines), 12))
+    needle_sample = "\n".join(needle_lines[:window]).strip()
+    if not needle_sample:
+        return ""
+    best_ratio = 0.0
+    best_line = 0
+    best_preview = ""
+    limit = min(len(orig_lines), 2000)
+    for idx in range(0, max(1, limit - window + 1)):
+        chunk = "\n".join(orig_lines[idx:idx + window]).strip()
+        if not chunk:
+            continue
+        ratio = difflib.SequenceMatcher(None, needle_sample, chunk).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_line = idx + 1
+            best_preview = orig_lines[idx].strip()[:100]
+    if best_ratio < 0.45:
+        return ""
+    return f" (closest match near line {best_line}, similarity {best_ratio:.2f}: {best_preview!r})"
 
 
 def apply_replacements(original: str, edits: list[dict]) -> str:
@@ -554,7 +1127,8 @@ def apply_replacements(original: str, edits: list[dict]) -> str:
                 if start >= 0:
                     matched_old = candidate_old
         if start < 0:
-            raise ValueError(f"edits[{index}]: old_text not found")
+            hint = _closest_match_hint(original, old)
+            raise ValueError(f"edits[{index}]: old_text not found{hint}")
         pos = original.find(matched_old, start + 1)
         if pos >= 0:
             count = 1
@@ -578,9 +1152,7 @@ def apply_replacements(original: str, edits: list[dict]) -> str:
 def ensure_live_write_target(store: Path, path: str, *, create_parents: bool = False) -> Path:
     target = workspace_path(store, path)
     parts = path.split("/")[1:]
-    if any(part.startswith(".") for part in parts) or any(part.casefold() in {
-        "diagnostics", "capture_codex_request.py", "id_rsa.txt", "id_ed25519.txt",
-    } for part in parts):
+    if is_protected_rel_parts(parts):
         raise ValueError("protected workspace path")
     if target.is_relative_to(Path(__file__).resolve().parent):
         raise ValueError("the running MCP project is not editable through this server")
@@ -692,7 +1264,7 @@ def restore_direct_backup(store: Path, backup_id: str) -> dict:
         return {"status": "restored", "path": meta["path"], "version": meta["previous_version"]}
 
 
-def edit_live_file(store: Path, path: str, edits: list[dict], version: str = "") -> dict:
+def edit_live_file(store: Path, path: str, edits: list[dict], version: str = "", dry_run: bool = False) -> dict:
     """Apply exact unique replacements directly to an existing workspace file with automatic backup."""
     try:
         with local_direct_lock(store):
@@ -705,11 +1277,29 @@ def edit_live_file(store: Path, path: str, edits: list[dict], version: str = "")
                 previous_version = digest(current)
                 if version and previous_version != version:
                     return {"ok": False, "error": "file version changed; read it again"}
-                revised = apply_replacements(decode_text(current), edits)
+                original_text = decode_text(current)
+                revised = apply_replacements(original_text, edits)
                 data = revised.encode("utf-8")
                 if not data or b"\0" in data or len(data) > MAX_TEXT_BYTES or data == current:
-                    return {"ok": False, "error": "replacement must be changed, nonempty UTF-8 text of at most 256 KiB"}
+                    return {"ok": False, "error": f"replacement must be changed, nonempty UTF-8 text of at most {MAX_TEXT_BYTES // (1024 * 1024)} MiB"}
                 new_version = digest(data)
+                if dry_run:
+                    diff_text = "".join(difflib.unified_diff(
+                        original_text.splitlines(keepends=True),
+                        revised.splitlines(keepends=True),
+                        fromfile=f"a/{path}",
+                        tofile=f"b/{path}",
+                        n=2,
+                    ))
+                    return {
+                        "ok": True,
+                        "dry_run": True,
+                        "path": path,
+                        "version": previous_version,
+                        "would_change_to": new_version,
+                        "diff": diff_text[:4000],
+                        "diff_truncated": len(diff_text) > 4000,
+                    }
                 backup_id = save_direct_backup(store, path, target, current, new_version)
                 try:
                     atomic_write(target, data, create=False, replace=replace_preserving_acl)

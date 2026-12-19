@@ -195,3 +195,155 @@ def test_fail_closed_rejects_missing_or_placeholder_config(monkeypatch):
     monkeypatch.setenv("MCP_PUBLIC_BASE", "https://your-node.ts.net")
     with pytest.raises(ValueError, match="MCP_PUBLIC_BASE"):
         create_probe("fixture-only")
+
+
+def test_live_tool_annotations_schemas_and_routing_descriptions(tmp_path):
+    server = create_probe("fixture-only", workspace_store=tmp_path, live=True)
+    tools = {tool.name: tool.to_mcp_tool() for tool in asyncio.run(server.list_tools())}
+
+    read_only_tools = {
+        "probe", "list_workspaces", "list_workspace_dir", "find_workspace_files",
+        "search_workspace_content", "read_workspace_ranges", "query_workspace_git",
+        "search_workspace_ast", "read_command_job",
+    }
+    for name, tool in tools.items():
+        ann = tool.annotations
+        assert ann is not None and ann.title and tool.title == ann.title
+        assert ann.open_world_hint is (name == "run_workspace_command")
+        if name in read_only_tools:
+            assert ann.read_only_hint is True
+            assert ann.destructive_hint is False
+            assert ann.idempotent_hint is True
+
+    assert tools["edit_workspace_file"].annotations.destructive_hint is False
+    assert tools["edit_workspace_file"].annotations.idempotent_hint is False
+    assert tools["write_workspace_file"].annotations.destructive_hint is True
+    assert tools["write_workspace_file"].annotations.idempotent_hint is False
+    assert tools["run_workspace_command"].annotations.destructive_hint is True
+    assert tools["stop_command_job"].annotations.destructive_hint is True
+    assert tools["stop_command_job"].annotations.idempotent_hint is True
+
+    git_props = tools["query_workspace_git"].input_schema["properties"]
+    assert git_props["operation"]["enum"] == ["status", "log", "diff"]
+    ast_props = tools["search_workspace_ast"].input_schema["properties"]
+    assert set(ast_props["language"]["enum"]) >= {"python", "typescript", "rust"}
+    range_props = tools["read_workspace_ranges"].input_schema["properties"]["ranges"]["items"]["properties"]
+    assert range_props["start_column"]["description"]
+    assert tools["edit_workspace_file"].input_schema["properties"]["version"]["description"]
+    assert tools["write_workspace_file"].input_schema["properties"]["version"]["description"]
+    assert "Do NOT use this tool to replace" in tools["run_workspace_command"].description
+    assert "Prefer edit_workspace_file" in tools["write_workspace_file"].description
+
+
+def test_stateless_json_concurrent_duplicate_ids_and_safe_logging(tmp_path, monkeypatch, caplog):
+    import httpx2
+    import oauth_probe
+    from starlette.middleware import Middleware as ASGIMiddleware
+
+    monkeypatch.setattr(oauth_probe.OwnerGitHubProvider, "load_access_token",
+                        lambda self, token: asyncio.sleep(0, result=AccessToken(
+                            token=token, client_id="c1", scopes=[], subject="fixture-owner-id")))
+    server = create_probe("fixture-only", workspace_store=tmp_path, live=True)
+    app = server.http_app(
+        path="/mcp",
+        transport="streamable-http",
+        stateless_http=True,
+        json_response=True,
+        middleware=[ASGIMiddleware(oauth_probe._SafeAccessLogMiddleware)],
+    )
+
+    async def exercise():
+        async with app.lifespan(app):
+            transport = httpx2.ASGITransport(app=app)
+            async with httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                headers = {
+                    "Authorization": "Bearer valid",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                }
+                reqs = [
+                    client.post("/mcp?secret=do-not-log", headers=headers,
+                                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "list_workspaces", "arguments": {}}}),
+                    client.post("/mcp?secret=do-not-log", headers=headers,
+                                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "probe", "arguments": {}}}),
+                ]
+                return await asyncio.gather(*reqs)
+
+    with caplog.at_level("INFO"):
+        responses = asyncio.run(exercise())
+    assert all(r.status_code == 200 and r.headers["content-type"].startswith("application/json") for r in responses)
+    server_logs = "\n".join(r.getMessage() for r in caplog.records if r.name == "oauth_probe")
+    assert "MCP tools/call done tool=list_workspaces status=ok" in server_logs
+    assert "HTTP POST /mcp status=200" in server_logs
+    assert "do-not-log" not in server_logs
+
+
+def test_owner_provider_singleflight_deduplicates_concurrent_upstream_checks(tmp_path, monkeypatch):
+    import sqlite3
+    import time
+    import httpx2
+    from fastmcp.server.auth.oauth_proxy.models import JTIMapping, UpstreamTokenSet
+
+    monkeypatch.setenv("MCP_GITHUB_OWNER_ID", "424242")
+    with sqlite3.connect(tmp_path / "proposals.db") as conn:
+        conn.execute("CREATE TABLE proposals (id TEXT PRIMARY KEY, body TEXT, state TEXT, approval TEXT)")
+    server = create_probe("fixture-only", workspace_store=tmp_path, live=True)
+    server.http_app(path="/mcp")
+    provider = server.auth
+    http_calls = 0
+
+    async def mock_handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal http_calls
+        http_calls += 1
+        await asyncio.sleep(0.05)
+        if request.url.path == "/user":
+            return httpx2.Response(200, json={"id": 424242, "login": "owner"})
+        return httpx2.Response(200, json=[], headers={"x-oauth-scopes": ""})
+
+    mock_client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_handler))
+    provider._token_validator._http_client = mock_client
+
+    async def exercise():
+        try:
+            jti = "singleflight-jti"
+            up_id = "singleflight-up"
+            token = provider.jwt_issuer.issue_access_token(client_id="c1", scopes=[], jti=jti, expires_in=3600)
+            await provider._jti_mapping_store.put(key=jti, value=JTIMapping(jti=jti, upstream_token_id=up_id, created_at=time.time()))
+            await provider._upstream_token_store.put(
+                key=up_id,
+                value=UpstreamTokenSet(
+                    upstream_token_id=up_id, access_token="gho_dummy", refresh_token=None,
+                    refresh_token_expires_at=None, expires_at=time.time() + 3600,
+                    token_type="Bearer", scope="", client_id="c1", created_at=time.time(),
+                ),
+            )
+            valid_calls = [provider.load_access_token(token) for _ in range(4)]
+            junk_calls = [provider.load_access_token(f"invalid.junk.{i}") for i in range(300)]
+            return await asyncio.gather(*valid_calls, *junk_calls)
+        finally:
+            await mock_client.aclose()
+            provider._token_validator._http_client = None
+
+    results = asyncio.run(exercise())
+    assert all(r is not None for r in results[:4])
+    assert all(r is None for r in results[4:])
+    assert http_calls == 2
+    assert getattr(provider, "_token_verify_locks", {}) == {}
+
+
+def test_lifespan_initializes_and_closes_shared_http_client(tmp_path):
+    server = create_probe("fixture-only", workspace_store=tmp_path, live=True)
+    app = server.http_app(path="/mcp", transport="streamable-http", stateless_http=True, json_response=True)
+    verifier = server.auth._token_validator
+    assert verifier._http_client is None
+
+    async def cycle():
+        async with app.lifespan(app):
+            assert verifier._http_client is not None and not verifier._http_client.is_closed
+            return verifier._http_client
+
+    client_used = asyncio.run(cycle())
+    assert client_used.is_closed
+    assert verifier._http_client is None

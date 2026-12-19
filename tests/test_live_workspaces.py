@@ -277,7 +277,7 @@ def test_ast_search_filters_protected_paths_and_limits(roots):
         ("demo/src/a.py", 1), ("demo/src/a.py", 5),
     ]
     assert result["hits"][0]["text"].startswith("def alpha")
-    assert not result["truncated"] and result["skipped"] == 2
+    assert not result["truncated"] and result["skipped"] == 1
     limited = live.search_ast(store, "demo", "def $F($$$): $$$", "python", "src", limit=1)
     assert len(limited["hits"]) == 1 and limited["truncated"]
     empty = live.search_ast(store, "demo", "class $C: $$$", "python", "src")
@@ -565,3 +565,98 @@ def test_git_query_diff_deleted_unstaged_file_and_sanitizes_stderr(roots):
     doc.unlink()
     diff = live.git_query(store, "demo", "diff", path="demo/gone.md")
     assert "-hello deleted" in diff["output"]
+
+
+def test_list_dir_skips_build_dirs_offline_attrs_and_respects_deadline(roots, monkeypatch):
+    _, root = roots
+    (root / "ok.txt").write_bytes(b"ok")
+    for skip in ("dist", "build", "target", "coverage"):
+        d = root / skip
+        d.mkdir()
+        (d / "ignored.txt").write_bytes(b"x")
+    offline = root / "cloud_placeholder.txt"
+    offline.write_bytes(b"cloud")
+
+    res = live.list_dir("demo", depth=2, limit=50)
+    paths = [e["path"] for e in res["entries"]]
+    for skip in ("dist", "build", "target", "coverage"):
+        assert f"demo/{skip}" not in paths
+    assert "demo/cloud_placeholder.txt" in paths
+
+    fake_attr_entry = os.stat_result((0o100644, 0, 0, 1, 0, 0, 5, 0, 0, 0))
+    assert not edits.offline_placeholder(fake_attr_entry)
+
+    real_scandir = os.scandir
+
+    class _WrappedEntry:
+        def __init__(self, inner):
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
+
+        def stat(self, *, follow_symlinks=True):
+            real_st = self._inner.stat(follow_symlinks=follow_symlinks)
+            if self.name == "cloud_placeholder.txt":
+                return SimpleNamespace(st_mode=real_st.st_mode, st_file_attributes=0x400000,
+                                       st_nlink=real_st.st_nlink, st_size=real_st.st_size)
+            return real_st
+
+    class _WrappedScandir:
+        def __init__(self, ctx):
+            self._ctx = ctx
+
+        def __enter__(self):
+            return [_WrappedEntry(item) for item in self._ctx.__enter__()]
+
+        def __exit__(self, *exc):
+            return self._ctx.__exit__(*exc)
+
+    monkeypatch.setattr(live.os, "scandir", lambda path: _WrappedScandir(real_scandir(path)))
+    filtered = live.list_dir("demo", depth=1, limit=50)
+    filtered_paths = [e["path"] for e in filtered["entries"]]
+    assert "demo/ok.txt" in filtered_paths
+    assert "demo/cloud_placeholder.txt" not in filtered_paths
+
+    monkeypatch.setattr(live, "LIST_DIR_SECONDS", -1.0)
+    timed = live.list_dir("demo", depth=2, limit=50)
+    assert timed["truncated"] is True and timed["entries"] == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="uses Windows Job Object process tree cleanup")
+def test_run_cli_kills_process_tree_on_timeout_and_bounds_fallback(roots, monkeypatch):
+    import time
+    store, root = roots
+    marker = root / "escaped_child.txt"
+    script = root / "spawn_tree.py"
+    child_code = f"import pathlib, time; time.sleep(1.5); pathlib.Path({marker.as_posix()!r}).write_text('x')"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        live._run_cli([sys.executable, str(script)], timeout=0.4)
+    time.sleep(1.8)
+    assert not marker.exists()
+
+    closed_handles = []
+    real_popen = subprocess.Popen
+    real_close = live._close_job_object
+
+    class _AbortingPopen(real_popen):
+        def communicate(self, input=None, timeout=None):
+            raise RuntimeError("boom during communicate")
+
+    monkeypatch.setattr(live.subprocess, "Popen", _AbortingPopen)
+    monkeypatch.setattr(live, "_close_job_object", lambda h: (closed_handles.append(h), real_close(h)))
+    with pytest.raises(RuntimeError, match="boom"):
+        live._run_cli([sys.executable, "-c", "import time; time.sleep(10)"], timeout=5)
+    assert closed_handles and closed_handles[0] is not None
+
+    seen_timeout = []
+    monkeypatch.setattr(live, "EVERYTHING", root / "missing_es.exe")
+    monkeypatch.setattr(live, "_rg_find_candidates", lambda r, timeout=5.0: seen_timeout.append(timeout) or [])
+    monkeypatch.setattr(live, "FIND_FILES_SECONDS", 2.0)
+    assert live.find_files(store, "demo", "abc")["paths"] == []
+    assert seen_timeout and 1.0 <= seen_timeout[0] <= 2.0
