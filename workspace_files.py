@@ -1,5 +1,6 @@
 import ctypes
 import json
+import logging
 import ntpath
 import os
 import re
@@ -8,25 +9,78 @@ import zlib
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path, PureWindowsPath
 
-from synthetic_edits import atomic_write, connect, decode_text, digest, read_bytes, reparse
+from synthetic_edits import atomic_write, connect, decode_text, digest, offline_placeholder, read_bytes, reparse
 
 
-def load_workspaces() -> dict[str, Path]:
-    raw = os.environ.get("MCP_WORKSPACES", "").strip()
-    if raw:
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError("MCP_WORKSPACES must be a JSON object")
-        return {str(k).strip(): Path(str(v)) for k, v in data.items() if str(k).strip()}
-    cfg = Path(__file__).resolve().with_name("workspaces.json")
-    if cfg.is_file():
-        data = json.loads(cfg.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {str(k).strip(): Path(str(v)) for k, v in data.items() if str(k).strip()}
-    return {"demo": Path.cwd()}
+_WF_LOGGER = logging.getLogger(__name__)
+DEFAULT_WORKSPACES: dict[str, Path] = {}
+_WORKSPACE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_LOCAL_DRIVE_ANCHOR_RE = re.compile(r"^[A-Za-z]:\\$")
+_SELF_PROJECT_ROOT = Path(__file__).resolve().parent
 
 
-WORKSPACES = load_workspaces()
+def _persistent_state_root() -> Path | None:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app_data:
+        return None
+    try:
+        return (Path(local_app_data) / "WindowsGeminiMCP").resolve(strict=False)
+    except OSError:
+        return None
+
+
+def load_workspaces_config(raw_json: str | None = None, *, strict: bool = False) -> dict[str, Path]:
+    """Load default workspaces merged with validated optional MCP_WORKSPACES_JSON overrides."""
+    workspaces = dict(DEFAULT_WORKSPACES)
+    raw = os.environ.get("MCP_WORKSPACES_JSON", "") if raw_json is None else raw_json
+    raw = raw.strip()
+    if not raw:
+        return workspaces
+    try:
+        parsed = json.loads(raw)
+    except ValueError as err:
+        if strict:
+            raise ValueError("MCP_WORKSPACES_JSON must be a valid JSON object") from err
+        _WF_LOGGER.warning("Ignoring invalid MCP_WORKSPACES_JSON: %s", err)
+        return workspaces
+    if not isinstance(parsed, dict) or len(parsed) > 16:
+        if strict:
+            raise ValueError("MCP_WORKSPACES_JSON must be a JSON object with at most 16 entries")
+        _WF_LOGGER.warning("Ignoring invalid MCP_WORKSPACES_JSON object")
+        return workspaces
+
+    state_root = _persistent_state_root()
+    for name, path_str in parsed.items():
+        try:
+            if not isinstance(name, str) or not _WORKSPACE_NAME_RE.fullmatch(name):
+                raise ValueError(f"invalid workspace name: {name!r}")
+            if not isinstance(path_str, str) or not path_str.strip() or len(path_str) > 500:
+                raise ValueError(f"invalid workspace path for {name!r}")
+            cleaned = path_str.strip()
+            if cleaned.startswith(("\\\\", "//")):
+                raise ValueError(f"UNC and extended-length device paths are not permitted: {name!r}")
+            candidate = Path(cleaned)
+            if not candidate.is_absolute() or len(candidate.parts) <= 1:
+                raise ValueError(f"workspace root must be a non-root absolute directory: {name!r}")
+            for directory in (*reversed(candidate.parents), candidate):
+                attrs = directory.lstat()
+                if not stat.S_ISDIR(attrs.st_mode) or reparse(attrs) or offline_placeholder(attrs):
+                    raise ValueError(f"workspace root must use ordinary directories: {name!r}")
+            canonical = candidate.resolve(strict=True)
+            if os.name == "nt" and (str(canonical).startswith("\\\\") or not _LOCAL_DRIVE_ANCHOR_RE.fullmatch(canonical.anchor)):
+                raise ValueError(f"workspace root must use a canonical local drive path: {name!r}")
+            if canonical == _SELF_PROJECT_ROOT or canonical.is_relative_to(_SELF_PROJECT_ROOT):
+                raise ValueError(f"workspace root cannot target the MCP server directory: {name!r}")
+            if state_root is not None and (canonical == state_root or canonical.is_relative_to(state_root)):
+                raise ValueError(f"workspace root cannot target the MCP state directory: {name!r}")
+            if is_protected_rel_parts(canonical.parts[1:], is_leaf=False):
+                raise ValueError(f"workspace root cannot target a protected directory: {name!r}")
+            workspaces[name] = canonical
+        except (OSError, ValueError) as err:
+            if strict:
+                raise ValueError(str(err)) from None
+            _WF_LOGGER.warning("Skipping invalid MCP_WORKSPACES_JSON entry %r: %s", name, err)
+    return workspaces
 TEXT_SUFFIXES = frozenset(
     ".md .txt .rst .tex .bib .csv .tsv .json .jsonl .ndjson .yaml .yml .toml .ini .cfg .conf "
     ".py .ps1 .sh .bat .cmd .vbs .js .mjs .cjs .ts .tsx .jsx .html .css .xml .svg .sql .r .do "
@@ -57,9 +111,10 @@ PRIVATE_NAME = re.compile(
 )
 MAX_TEXT_BYTES = 1024 * 1024
 MAX_READ_BYTES = MAX_TEXT_BYTES
-MAX_READ_LINES = 300
-MAX_SNIPPET_CHARS = 12288
-MAX_TOTAL_READ_CHARS = 28 * 1024
+MAX_STREAM_READ_BYTES = 50 * 1024 * 1024
+MAX_READ_LINES = 500
+MAX_SNIPPET_CHARS = 16384
+MAX_TOTAL_READ_CHARS = 36 * 1024
 SEARCH_SCAN_LIMIT = 64
 
 
@@ -102,6 +157,23 @@ def is_protected_rel_parts(parts: list[str] | tuple[str, ...], *, is_leaf: bool 
             elif child not in ALLOWED_AGENTS_DIRS:
                 return True
     return False
+
+
+def _load_initial_workspaces() -> dict[str, Path]:
+    raw = os.environ.get("MCP_WORKSPACES_JSON", "").strip() or os.environ.get("MCP_WORKSPACES", "").strip()
+    if raw:
+        loaded = load_workspaces_config(raw, strict=False)
+        if loaded:
+            return loaded
+    cfg = Path(__file__).resolve().with_name("workspaces.json")
+    if cfg.is_file():
+        loaded = load_workspaces_config(cfg.read_text(encoding="utf-8"), strict=False)
+        if loaded:
+            return loaded
+    return {"demo": Path.cwd()}
+
+
+WORKSPACES = _load_initial_workspaces()
 
 
 def detect_newline(text: str) -> str:
@@ -226,12 +298,18 @@ def read_workspace_ranges(
     ranges: list[dict],
     *,
     reader=None,
+    stream_reader=None,
     include_line_hashes: bool = False,
+    snippet_chars: int = MAX_SNIPPET_CHARS,
 ) -> list[dict]:
     if not 1 <= len(ranges) <= 8:
         raise ValueError("request 1 to 8 file ranges")
+    if not 1 <= snippet_chars <= MAX_SNIPPET_CHARS:
+        raise ValueError("invalid snippet character budget")
     results = []
     total_remaining = MAX_TOTAL_READ_CHARS
+    file_cache: dict[str, tuple[str, list[str]]] = {}
+    large_paths: set[str] = set()
     with ExitStack() as stack:
         connection = None
         if reader is None:
@@ -249,8 +327,34 @@ def read_workspace_ranges(
                     )
             elif not 1 <= start <= end or end - start >= MAX_READ_LINES or column < 1:
                 raise ValueError(f"each range must contain 1 to {MAX_READ_LINES} lines, numbered from 1")
-            content = reader(store, path_name) if reader is not None else exported_content(connection, path_name)
-            lines = decode_text(content).splitlines(keepends=True) if content is not None else []
+
+            range_budget = min(snippet_chars, total_remaining)
+            if path_name in large_paths and stream_reader is not None:
+                stream_res = stream_reader(
+                    store, path_name, start, end, column, range_budget, include_line_hashes,
+                )
+                total_remaining = max(0, total_remaining - len(stream_res["text"]))
+                results.append(stream_res)
+                continue
+
+            if path_name not in file_cache:
+                try:
+                    content = reader(store, path_name) if reader is not None else exported_content(connection, path_name)
+                except ValueError as err:
+                    if stream_reader is not None and "too large" in str(err).casefold():
+                        large_paths.add(path_name)
+                        stream_res = stream_reader(
+                            store, path_name, start, end, column, range_budget, include_line_hashes,
+                        )
+                        total_remaining = max(0, total_remaining - len(stream_res["text"]))
+                        results.append(stream_res)
+                        continue
+                    raise
+                ver = digest(content) if content is not None else "missing"
+                cached_lines = decode_text(content).splitlines(keepends=True) if content is not None else []
+                file_cache[path_name] = (ver, cached_lines)
+
+            version, lines = file_cache[path_name]
             if negative_mode:
                 eff_start = max(1, len(lines) + start + 1)
                 eff_end = len(lines) + end + 1
@@ -259,7 +363,6 @@ def read_workspace_ranges(
             if column != 1 and (eff_start > len(lines) or column > len(lines[eff_start - 1])):
                 raise ValueError("start column is outside the requested line")
             show = []
-            range_budget = min(MAX_SNIPPET_CHARS, total_remaining)
             remaining = range_budget
             last_line = None
             continuation = None
@@ -291,7 +394,7 @@ def read_workspace_ranges(
             total_remaining = max(0, total_remaining - consumed)
             results.append({
                 "path": path_name,
-                "version": digest(content) if content is not None else "missing",
+                "version": version,
                 "start_line": eff_start if negative_mode else start,
                 "start_column": column,
                 "end_line": last_line,
@@ -349,6 +452,14 @@ def snapshot_version(connection, name: str) -> str:
 
 @contextmanager
 def windows_path_guard(store: Path, name: str, *, share_delete: bool = True):
+    target = resolve_workspace_target(store, name)
+    with pin_windows_path(target, share_mode=5 if share_delete else 1):
+        yield resolve_workspace_target(store, name)
+
+
+@contextmanager
+def pin_windows_path(target: Path, *, share_mode: int):
+    """Hold handles to a caller-validated path and its ancestors until the read finishes."""
     if os.name != "nt":
         raise RuntimeError("workspace file actions require Windows")
     from ctypes import wintypes
@@ -360,7 +471,6 @@ def windows_path_guard(store: Path, name: str, *, share_delete: bool = True):
     create_file.restype = wintypes.HANDLE
     close_handle = kernel.CloseHandle
     close_handle.argtypes = (wintypes.HANDLE,)
-    target = resolve_workspace_target(store, name)
     with ExitStack() as pins:
         for directory in (*reversed(target.parent.parents), target.parent):
             handle = create_file(str(directory), 1, 3, None, 3, 0x02200000, None)
@@ -371,11 +481,11 @@ def windows_path_guard(store: Path, name: str, *, share_delete: bool = True):
             if not stat.S_ISDIR(attributes.st_mode) or reparse(attributes):
                 raise ValueError("workspace directory changed")
         if target.exists():
-            handle = create_file(str(target), 0x80000000, 5 if share_delete else 1, None, 3, 0x00200000, None)
+            handle = create_file(str(target), 0x80000000, share_mode, None, 3, 0x00200000, None)
             if handle == ctypes.c_void_p(-1).value:
                 raise ctypes.WinError(ctypes.get_last_error())
             pins.callback(close_handle, handle)
-        yield resolve_workspace_target(store, name)
+        yield
 
 
 def share_workspace_text(store: Path, name: str) -> dict:
