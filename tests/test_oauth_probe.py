@@ -173,8 +173,12 @@ def test_dcr_client_limit_rejects_excess_registrations(monkeypatch, caplog, tmp_
 def test_live_mode_registers_list_workspace_dir_tool(tmp_path):
     server = create_probe("fixture-only", workspace_store=tmp_path, live=True)
     tool_names = {tool.name for tool in asyncio.run(server.list_tools())}
-    assert "list_workspace_dir" in tool_names
-    assert len(tool_names) == 13
+    assert {
+        "list_workspace_dir", "outline_workspace_files", "query_workspace_tables",
+        "batch_edit_workspace_files", "inspect_workspace_document", "run_workspace_checks",
+        "restore_workspace_backup", "query_workspace_symbol", "python_session", "run_workspace_task",
+    } <= tool_names
+    assert len(tool_names) == 22
 
 
 def test_fail_closed_rejects_missing_or_placeholder_config(monkeypatch):
@@ -203,13 +207,22 @@ def test_live_tool_annotations_schemas_and_routing_descriptions(tmp_path):
 
     read_only_tools = {
         "probe", "list_workspaces", "list_workspace_dir", "find_workspace_files",
-        "search_workspace_content", "read_workspace_ranges", "query_workspace_git",
-        "search_workspace_ast", "read_command_job",
+        "search_workspace_content", "read_workspace_ranges", "outline_workspace_files",
+        "query_workspace_git", "search_workspace_ast", "query_workspace_symbol",
+        "query_workspace_tables", "inspect_workspace_document", "read_command_job",
     }
+    open_world_tools = {
+        "run_workspace_command", "run_workspace_checks", "run_workspace_task",
+        "batch_edit_workspace_files", "python_session",
+    }
+    assert tools["run_workspace_task"].annotations.destructive_hint is True
+    assert tools["run_workspace_task"].annotations.read_only_hint is False
+    assert tools["python_session"].annotations.destructive_hint is True
+    assert tools["python_session"].annotations.read_only_hint is False
     for name, tool in tools.items():
         ann = tool.annotations
         assert ann is not None and ann.title and tool.title == ann.title
-        assert ann.open_world_hint is (name == "run_workspace_command")
+        assert ann.open_world_hint is (name in open_world_tools)
         if name in read_only_tools:
             assert ann.read_only_hint is True
             assert ann.destructive_hint is False
@@ -219,12 +232,19 @@ def test_live_tool_annotations_schemas_and_routing_descriptions(tmp_path):
     assert tools["edit_workspace_file"].annotations.idempotent_hint is False
     assert tools["write_workspace_file"].annotations.destructive_hint is True
     assert tools["write_workspace_file"].annotations.idempotent_hint is False
+    assert tools["batch_edit_workspace_files"].annotations.destructive_hint is True
+    assert tools["batch_edit_workspace_files"].annotations.idempotent_hint is False
     assert tools["run_workspace_command"].annotations.destructive_hint is True
+    assert tools["run_workspace_checks"].annotations.destructive_hint is True
     assert tools["stop_command_job"].annotations.destructive_hint is True
     assert tools["stop_command_job"].annotations.idempotent_hint is True
+    assert tools["restore_workspace_backup"].annotations.destructive_hint is True
+    assert tools["restore_workspace_backup"].annotations.read_only_hint is False
 
     git_props = tools["query_workspace_git"].input_schema["properties"]
-    assert git_props["operation"]["enum"] == ["status", "log", "diff"]
+    assert set(git_props["operation"]["enum"]) == {
+        "status", "log", "diff", "diff_staged", "diff_stat", "show", "branch", "worktree", "blame",
+    }
     ast_props = tools["search_workspace_ast"].input_schema["properties"]
     assert set(ast_props["language"]["enum"]) >= {"python", "typescript", "rust"}
     range_props = tools["read_workspace_ranges"].input_schema["properties"]["ranges"]["items"]["properties"]
@@ -329,7 +349,7 @@ def test_owner_provider_singleflight_deduplicates_concurrent_upstream_checks(tmp
     results = asyncio.run(exercise())
     assert all(r is not None for r in results[:4])
     assert all(r is None for r in results[4:])
-    assert http_calls == 2
+    assert http_calls == 1
     assert getattr(provider, "_token_verify_locks", {}) == {}
 
 
@@ -347,3 +367,113 @@ def test_lifespan_initializes_and_closes_shared_http_client(tmp_path):
     client_used = asyncio.run(cycle())
     assert client_used.is_closed
     assert verifier._http_client is None
+
+
+def test_build_uvicorn_config_defaults_to_120s_and_honors_env_override(monkeypatch):
+    import oauth_probe
+
+    monkeypatch.delenv("MCP_KEEP_ALIVE_SECONDS", raising=False)
+    cfg = oauth_probe.build_uvicorn_config()
+    assert cfg == {"access_log": False, "proxy_headers": False, "timeout_keep_alive": 120}
+
+    monkeypatch.setenv("MCP_KEEP_ALIVE_SECONDS", "95")
+    assert oauth_probe.build_uvicorn_config()["timeout_keep_alive"] == 95
+
+    monkeypatch.setenv("MCP_KEEP_ALIVE_SECONDS", "0")
+    with pytest.raises(ValueError, match="MCP_KEEP_ALIVE_SECONDS"):
+        oauth_probe.build_uvicorn_config()
+
+
+def test_healthz_returns_minimal_ok_without_auth():
+    app = create_probe("fixture-only").http_app(
+        host_origin_protection=True,
+        allowed_hosts=[TEST_PUBLIC_HOST], allowed_origins=[TEST_PUBLIC_BASE],
+    )
+    with TestClient(app) as client:
+        resp = client.get("/healthz", headers={"Host": TEST_PUBLIC_HOST})
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_benign_win_reset_filter_is_narrow():
+    import logging
+    from oauth_probe import _BenignWinResetFilter
+
+    flt = _BenignWinResetFilter()
+
+    def make_record(name: str, msg: str, exc: BaseException | None):
+        exc_info = (type(exc), exc, None) if exc is not None else None
+        return logging.LogRecord(name, logging.ERROR, __file__, 1, msg, (), exc_info)
+
+    win_reset = ConnectionResetError("connection reset")
+    win_reset.winerror = 10054
+    other_reset = ConnectionResetError("other reset")
+    other_reset.winerror = 10053
+
+    assert not flt.filter(make_record(
+        "asyncio",
+        "Exception in callback _ProactorBasePipeTransport._call_connection_lost()",
+        win_reset,
+    ))
+    assert flt.filter(make_record("asyncio", "Exception in callback other_cb()", win_reset))
+    assert flt.filter(make_record(
+        "asyncio",
+        "Exception in callback _ProactorBasePipeTransport._call_connection_lost()",
+        other_reset,
+    ))
+    assert flt.filter(make_record(
+        "asyncio",
+        "Exception in callback _ProactorBasePipeTransport._call_connection_lost()",
+        RuntimeError("boom"),
+    ))
+    assert flt.filter(make_record(
+        "oauth_probe",
+        "Exception in callback _ProactorBasePipeTransport._call_connection_lost()",
+        win_reset,
+    ))
+
+
+def test_live_token_cache_ttl_defaults_to_3600_and_honors_env(monkeypatch, tmp_path):
+    import oauth_probe
+
+    monkeypatch.delenv("MCP_TOKEN_CACHE_TTL_SECONDS", raising=False)
+    assert oauth_probe._live_token_cache_ttl() == 3600
+    server = create_probe("fixture-only", workspace_store=tmp_path, live=True)
+    assert server.auth._token_validator._cache._ttl == 3600
+
+    monkeypatch.setenv("MCP_TOKEN_CACHE_TTL_SECONDS", "900")
+    assert oauth_probe._live_token_cache_ttl() == 900
+
+    monkeypatch.setenv("MCP_TOKEN_CACHE_TTL_SECONDS", "10")
+    assert oauth_probe._live_token_cache_ttl() == 60
+
+    monkeypatch.setenv("MCP_TOKEN_CACHE_TTL_SECONDS", "invalid")
+    assert oauth_probe._live_token_cache_ttl() == 3600
+
+
+def test_run_blocking_enforces_concurrency_limit(monkeypatch):
+    import threading
+    import time
+    import oauth_probe
+
+    monkeypatch.setenv("MCP_MAX_CONCURRENT_BLOCKING", "2")
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def slow_work():
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.05)
+        finally:
+            with lock:
+                active -= 1
+
+    async def exercise():
+        await asyncio.gather(*(oauth_probe._run_blocking(slow_work) for _ in range(6)))
+
+    asyncio.run(exercise())
+    assert peak == 2

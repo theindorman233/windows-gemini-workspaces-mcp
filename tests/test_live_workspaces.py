@@ -108,9 +108,11 @@ def test_live_tools_and_full_batch_workflow(roots):
         async with Client(server) as client:
             assert {tool.name for tool in await client.list_tools()} == {
                 "probe", "list_workspaces", "list_workspace_dir", "find_workspace_files", "search_workspace_content",
-                "read_workspace_ranges", "query_workspace_git", "search_workspace_ast",
-                "edit_workspace_file", "write_workspace_file",
-                "run_workspace_command", "read_command_job", "stop_command_job",
+                "read_workspace_ranges", "outline_workspace_files", "query_workspace_git", "search_workspace_ast",
+                "query_workspace_symbol", "query_workspace_tables", "inspect_workspace_document",
+                "edit_workspace_file", "write_workspace_file", "batch_edit_workspace_files",
+                "restore_workspace_backup", "run_workspace_checks", "run_workspace_command",
+                "python_session", "run_workspace_task", "read_command_job", "stop_command_job",
             }
             ranges = [{"path": "demo/甲.md", "start_line": 1, "end_line": 2}]
             first_read, = (await client.call_tool("read_workspace_ranges", {"ranges": ranges})).data

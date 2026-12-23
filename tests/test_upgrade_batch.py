@@ -31,28 +31,28 @@ def test_read_limits_and_cross_range_budget_with_cursor_replay(temp_roots):
     store, docs, _ = temp_roots
     assert wf.MAX_TEXT_BYTES == 1024 * 1024
     assert wf.MAX_READ_BYTES == 1024 * 1024
-    assert wf.MAX_READ_LINES == 300
-    assert wf.MAX_SNIPPET_CHARS == 12288
+    assert wf.MAX_READ_LINES == 500
+    assert wf.MAX_SNIPPET_CHARS == 16384
 
-    # 300-line single range is allowed; 301 is rejected.
+    # 500-line single range is allowed; 501 is rejected.
     big = docs / "big.txt"
-    big.write_text("".join(f"line-{i:03d}: " + ("x" * 100) + "\n" for i in range(1, 310)), encoding="utf-8")
-    res_300 = wf.read_workspace_ranges(
-        store, [{"path": "docs/big.txt", "start_line": 1, "end_line": 300}], reader=live.read_live
+    big.write_text("".join(f"line-{i:03d}: " + ("x" * 100) + "\n" for i in range(1, 510)), encoding="utf-8")
+    res_500 = wf.read_workspace_ranges(
+        store, [{"path": "docs/big.txt", "start_line": 1, "end_line": 500}], reader=live.read_live
     )
-    assert res_300[0]["total_lines"] == 309
-    assert res_300[0]["truncated"] is True
-    assert res_300[0]["next"] is not None
+    assert res_500[0]["total_lines"] == 509
+    assert res_500[0]["truncated"] is True
+    assert res_500[0]["next"] is not None
 
-    with pytest.raises(ValueError, match="300"):
+    with pytest.raises(ValueError, match="500"):
         wf.read_workspace_ranges(
-            store, [{"path": "docs/big.txt", "start_line": 1, "end_line": 301}], reader=live.read_live
+            store, [{"path": "docs/big.txt", "start_line": 1, "end_line": 501}], reader=live.read_live
         )
 
     # Cross-range budget forces partial + unstarted trailing range cursors.
     files = [docs / f"f{i}.txt" for i in range(1, 5)]
     for f in files:
-        f.write_text(("a" * 15000) + "\nsecond\n", encoding="utf-8")
+        f.write_text(("a" * (wf.MAX_SNIPPET_CHARS + 2000)) + "\nsecond\n", encoding="utf-8")
     ranges = [{"path": f"docs/f{i}.txt", "start_line": 1, "end_line": 2} for i in range(1, 5)]
     out = wf.read_workspace_ranges(store, ranges, reader=live.read_live)
     assert len(out) == 4

@@ -1,15 +1,20 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "windows-gemini-workspaces-mcp"
-version = "1.0.0"
+version = "2.0.0"
 description = "Secure, GitHub-OAuth-protected live Windows workspace MCP server for Gemini App"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
-dependencies = ["fastmcp>=4.2.2"]
+dependencies = [
+    "fastmcp>=4.2.2",
+    "duckdb>=1.5.0",
+    "pypdf>=7.0.0",
+    "ast-grep-py>=0.51.0",
+]
 
 [tool.setuptools]
 py-modules = [
@@ -17,9 +22,16 @@ py-modules = [
     "live_workspaces",
     "workspace_files",
     "workspace_commands",
+    "workspace_docs",
+    "workspace_outline",
+    "workspace_tables",
+    "workspace_symbols",
+    "workspace_impact",
+    "workspace_sessions",
+    "workspace_kernel",
+    "workspace_tasks",
     "synthetic_edits",
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
 pythonpath = ["."]
