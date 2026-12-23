@@ -38,6 +38,10 @@ if ($Port) { $psi.EnvironmentVariables['MCP_PROBE_PORT'] = $Port }
 if ($Path) { $psi.EnvironmentVariables['MCP_PROBE_PATH'] = $Path }
 if ($AllowDcr) { $psi.EnvironmentVariables['MCP_ALLOW_DCR'] = $AllowDcr }
 if ($LogPath) { $psi.EnvironmentVariables['MCP_LOG_FILE'] = $LogPath }
+$psi.EnvironmentVariables['PYTHONFAULTHANDLER'] = '1'
+$psi.EnvironmentVariables['FASTMCP_CHECK_FOR_UPDATES'] = 'off'
+$psi.EnvironmentVariables['NO_COLOR'] = '1'
+$psi.EnvironmentVariables['TERM'] = 'dumb'
 
 $proc = [System.Diagnostics.Process]::Start($psi)
 $proc.StandardInput.WriteLine($Secret)

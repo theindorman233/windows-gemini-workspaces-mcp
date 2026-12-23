@@ -1,11 +1,12 @@
 #Requires -Version 7.0
 <#
-Re-registers both scheduled tasks for the Gemini MCP service. Requires an elevated
-PowerShell session: the existing task was created by an administrator and its file
-ACL refuses writes from a non-elevated token.
+Re-registers all three scheduled tasks for the Gemini MCP service and Cloudflare Tunnel.
+Requires an elevated PowerShell session: existing tasks created by an administrator refuse
+writes from a non-elevated token.
 
   WindowsGeminiMcpLive       logon + boot, launches wscript -> launch_hidden.vbs
-  WindowsGeminiMcpLiveGuard  every minute, launches wscript -> guard_hidden.vbs
+  WindowsGeminiMcpLiveGuard  every minute + wake, launches wscript -> guard_hidden.vbs
+  WindowsGeminiMcpTunnel     logon, launches wscript -> tunnel_hidden.vbs (unlimited runtime)
 
 Both actions go through wscript.exe, a GUI-subsystem host, so Task Scheduler never
 creates a console for the task. No RestartOnFailure is written: recovery is the
@@ -14,7 +15,8 @@ guard's job, which is far more informative than a blind retry.
 [CmdletBinding()]
 param(
     [string]$TaskName = 'WindowsGeminiMcpLive',
-    [string]$GuardTaskName = 'WindowsGeminiMcpLiveGuard'
+    [string]$GuardTaskName = 'WindowsGeminiMcpLiveGuard',
+    [string]$TunnelTaskName = 'WindowsGeminiMcpTunnel'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,7 +29,8 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $root = $PSScriptRoot
 $launchScript = Join-Path $root 'launch_hidden.vbs'
 $guardScript = Join-Path $root 'guard_hidden.vbs'
-foreach ($path in @($launchScript, $guardScript)) {
+$tunnelScript = Join-Path $root 'tunnel_hidden.vbs'
+foreach ($path in @($launchScript, $guardScript, $tunnelScript)) {
     if (-not (Test-Path -LiteralPath $path)) { throw "Missing launcher: $path" }
 }
 
@@ -40,7 +43,8 @@ function New-TaskXml {
         [string]$Description,
         [string]$Triggers,
         [string]$Arguments,
-        [string]$Execute = 'wscript.exe'
+        [string]$Execute = 'wscript.exe',
+        [string]$ExecutionTimeLimit = 'PT5M'
     )
     @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -74,7 +78,7 @@ $Triggers
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>$ExecutionTimeLimit</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -108,18 +112,33 @@ $guardTriggers = @"
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </TimeTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT10S</Delay>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[(Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1) or (Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=507)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+"@
+
+$tunnelTriggers = @"
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$userName</UserId>
+    </LogonTrigger>
 "@
 
 $mainXml = New-TaskXml -Description 'Hosts the Windows Gemini Workspaces Live MCP server on 127.0.0.1:8766.' `
     -Triggers $mainTriggers -Arguments ('//B //Nologo "{0}"' -f $launchScript)
-$guardXml = New-TaskXml -Description 'Restarts the Gemini MCP service when nothing listens on 127.0.0.1:8766.' `
+$guardXml = New-TaskXml -Description 'Restarts the Gemini MCP service and Cloudflare Tunnel when unhealthy.' `
     -Triggers $guardTriggers -Arguments ('//B //Nologo "{0}"' -f $guardScript)
+$tunnelXml = New-TaskXml -Description 'Runs the Cloudflare Tunnel (HTTP/2) for the Windows Gemini Workspaces MCP server.' `
+    -Triggers $tunnelTriggers -Arguments ('//B //Nologo "{0}"' -f $tunnelScript) -ExecutionTimeLimit 'PT0S'
 
 Register-ScheduledTask -TaskName $TaskName -Xml $mainXml -Force | Out-Null
 Register-ScheduledTask -TaskName $GuardTaskName -Xml $guardXml -Force | Out-Null
+Register-ScheduledTask -TaskName $TunnelTaskName -Xml $tunnelXml -Force | Out-Null
 
 $failures = @()
-foreach ($name in @($TaskName, $GuardTaskName)) {
+foreach ($name in @($TaskName, $GuardTaskName, $TunnelTaskName)) {
     $task = Get-ScheduledTask -TaskName $name
     $exec = $task.Actions[0]
     if ($exec.Execute -notlike '*wscript.exe') { $failures += "$name action is '$($exec.Execute)', expected wscript.exe" }
